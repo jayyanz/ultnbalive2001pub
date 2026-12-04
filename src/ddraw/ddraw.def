@@ -1,0 +1,10 @@
+LIBRARY ddraw.dll
+EXPORTS
+    DirectDrawCreate=FW_DirectDrawCreate@12
+    DirectDrawCreateEx=FW_DirectDrawCreateEx@16
+    DirectDrawEnumerateA=FW_DirectDrawEnumerateA@8
+    DirectDrawEnumerateExA=FW_DirectDrawEnumerateExA@12
+    NBA2001_DirectDrawCreate=DW_DirectDrawCreate@12
+    NBA2001_DirectDrawCreateEx=DW_DirectDrawCreateEx@16
+    NBA2001_DirectDrawEnumerateA=DW_DirectDrawEnumerateA@8
+    NBA2001_DirectDrawEnumerateExA=DW_DirectDrawEnumerateExA@12

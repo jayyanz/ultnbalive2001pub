@@ -1,0 +1,101 @@
+#!/bin/sh
+# Builds ultnbalive2001 with mingw-w64 (i686, 32-bit), in the restricted C++ subset (README "C++ rules").
+#   ./build.sh            everything built so far (the installer)
+#   ./build.sh installer  NBALive2001Setup.exe only
+#   ./build.sh main | debug   the Release 2 files: NBALive2001.exe (launcher), nba2001core.dll, ddraw.dll
+#                         (our DirectX 7 wrapper), nba2001fix.ini.default; Debug adds thrashlog.dll
+#   ./build.sh spike      the Release 2 spike tools (Debug only, never in a release): ddraw.dll
+#                         (ddraw_log, the DirectX 7 call logger) and thrashlog.dll (thrash_log)
+# Output: dist/Setup/NBALive2001Setup.exe and dist/NBALive2001Setup-<version>.zip; dist/Spike/.
+# The installer is one build (no Main/Debug split): it always writes logs\install.log.
+set -e
+cd "$(dirname "$0")"
+SRC=$(pwd)
+CC=i686-w64-mingw32-g++
+RC=i686-w64-mingw32-windres
+VERSION=$(cat VERSION)
+MAJ=$(echo $VERSION | cut -d. -f1); MIN=$(echo $VERSION | cut -d. -f2); PAT=$(echo $VERSION | cut -d. -f3)
+STAMP=${STAMP:-$(date -u +%Y%m%d.%H%M)}   # STAMP=... in the environment rebuilds one part with an earlier stamp
+
+res() {   # $1 name, $2 description, $3 file type (1 exe, 2 dll), $4 build name, $5 extra rc line
+    sed -e "s|@DESC@|$2|" -e "s|@NAME@|$1|" -e "s|@TYPE@|$3|" -e "s|@LINE@|$VERSION $4 ($STAMP)|" -e "s|@BUILD@|$4|" \
+        -e "s|@MAJ@|$MAJ|g" -e "s|@MIN@|$MIN|g" -e "s|@PAT@|$PAT|g" -e "s|@DEBUGFLAG@|0|" \
+        common/version.rc.in > $B/$1.rc
+    [ -n "$5" ] && echo "$5" >> $B/$1.rc
+    $RC -O coff -I$SRC -o $B/$1.res $B/$1.rc
+}
+
+installer() {
+    B=$SRC/build/Setup; O=$SRC/dist/Setup
+    rm -rf $B $O; mkdir -p $B $O
+    DEFS="-DNBA2001_DEBUG=0 -DNBA2001_VERSION_MAJOR=$MAJ -DNBA2001_VERSION_MINOR=$MIN -DNBA2001_VERSION_PATCH=$PAT -DNBA2001_BUILD_STAMP=\"$STAMP\""
+    CF="-O2 -std=gnu++17 -fno-exceptions -fno-rtti -fno-threadsafe-statics -Wall -I$SRC/common $DEFS -s -static-libgcc"
+    res NBALive2001Setup.exe "NBA Live 2001 fix: install from disc" 1 Setup "1 24 \"$SRC/installer/installer.manifest\""
+    $CC $CF -mwindows -o $O/NBALive2001Setup.exe installer/installer.cpp $B/NBALive2001Setup.exe.res \
+        -lcomctl32 -lcomdlg32 -lshell32
+    for f in $(cd $O && find . -type f | sed 's|^\./||'); do
+        case "$f" in
+            NBALive2001Setup.exe) ;;
+            *) echo "build: refusing to package $f (not a release file)"; exit 1 ;;
+        esac
+    done
+    rm -f dist/NBALive2001Setup-$VERSION.zip
+    (cd $O && zip -q -9 -r ../NBALive2001Setup-$VERSION.zip .)
+    echo "Setup $VERSION ($STAMP): $(cd $O && find . -type f | sed 's|^\./||' | tr '\n' ' ')"
+}
+
+spike() {
+    B=$SRC/build/Spike; O=$SRC/dist/Spike
+    rm -rf $B $O; mkdir -p $B $O
+    python3 tools/gen_thrash_thunks.py thrash_log
+    python3 tools/gen_ddraw_thunks.py ddraw_log
+    DEFS="-DNBA2001_DEBUG=1 -DNBA2001_VERSION_MAJOR=$MAJ -DNBA2001_VERSION_MINOR=$MIN -DNBA2001_VERSION_PATCH=$PAT -DNBA2001_BUILD_STAMP=\"$STAMP\""
+    CF="-O2 -std=gnu++17 -fno-exceptions -fno-rtti -fno-threadsafe-statics -Wall -I$SRC/common $DEFS -s -static-libgcc"
+    $CC $CF -shared -o $O/thrashlog.dll thrash_log/thrash_log.cpp thrash_log/thrash.def -Wl,--enable-stdcall-fixup
+    $CC $CF -shared -o $O/ddraw.dll ddraw_log/ddraw_log.cpp ddraw_log/ddraw.def -Wl,--enable-stdcall-fixup
+    echo "Spike $VERSION ($STAMP): $(cd $O && find . -type f | sed 's|^\./||' | sort | tr '\n' ' ')"
+}
+
+game() {   # $1 Main or Debug
+    V=$1; [ $V = Debug ] && D=1 || D=0
+    B=$SRC/build/$V; O=$SRC/dist/$V
+    rm -rf $B $O; mkdir -p $B $O
+    python3 tools/gen_ddraw_stubs.py ddraw_log ddraw
+    DEFS="-DNBA2001_DEBUG=$D -DNBA2001_VERSION_MAJOR=$MAJ -DNBA2001_VERSION_MINOR=$MIN -DNBA2001_VERSION_PATCH=$PAT -DNBA2001_BUILD_STAMP=\"$STAMP\""
+    CF="-O2 -std=gnu++17 -fno-exceptions -fno-rtti -fno-threadsafe-statics -Wall -I$SRC/common $DEFS -s -static-libgcc"
+    res NBALive2001.exe "NBA Live 2001 fix: launcher" 1 $V
+    $CC $CF -mwindows -o $O/NBALive2001.exe launcher/launcher.cpp $B/NBALive2001.exe.res -lversion
+    res nba2001core.dll "NBA Live 2001 fix: core" 2 $V
+    $CC $CF -shared -o $O/nba2001core.dll core/nba2001core.cpp $B/nba2001core.dll.res
+    res ddraw.dll "NBA Live 2001 fix: DirectX 7 on Direct3D 11" 2 $V
+    $CC $CF -shared -o $O/ddraw.dll ddraw/ddraw.cpp ddraw/ddraw.def $B/ddraw.dll.res -Wl,--enable-stdcall-fixup -ldxguid -luuid
+    cp common/nba2001fix.ini.default $O/
+    if [ $V = Debug ]; then
+        python3 tools/gen_thrash_thunks.py thrash_log
+        python3 tools/gen_ddraw_thunks.py ddraw_log
+        res ddrawlog.dll "NBA Live 2001 fix: DirectX 7 call logger (Debug)" 2 $V
+        $CC $CF -shared -o $O/ddrawlog.dll ddraw_log/ddraw_log.cpp ddraw_log/ddrawlog.def $B/ddrawlog.dll.res -Wl,--enable-stdcall-fixup
+        res thrashlog.dll "NBA Live 2001 fix: THRASH call logger (Debug)" 2 $V
+        $CC $CF -shared -o $O/thrashlog.dll thrash_log/thrash_log.cpp thrash_log/thrash.def $B/thrashlog.dll.res -Wl,--enable-stdcall-fixup
+    fi
+    for f in $(cd $O && find . -type f | sed 's|^\./||'); do
+        case "$f" in
+            NBALive2001.exe|nba2001core.dll|ddraw.dll|nba2001fix.ini.default) ;;
+            thrashlog.dll|ddrawlog.dll) [ $V = Debug ] || { echo "build: the loggers are Debug only"; exit 1; } ;;
+            *) echo "build: refusing to package $f (not a release file)"; exit 1 ;;
+        esac
+    done
+    for f in $O/*.exe $O/*.dll; do
+        if i686-w64-mingw32-objdump -p $f | grep -qiE "DLL Name: (libstdc|libgcc|libwinpthread)"; then echo "build: $f needs a mingw runtime DLL"; exit 1; fi
+    done
+    echo "$V $VERSION ($STAMP): $(cd $O && find . -type f | sed 's|^\./||' | sort | tr '\n' ' ')"
+}
+
+case "${1:-all}" in
+    installer) installer ;;
+    all) installer; game Main; game Debug ;;
+    main) game Main ;;
+    debug) game Debug ;;
+    spike) spike ;;
+    *) echo "usage: $0 [installer|main|debug|spike]"; exit 1 ;;
+esac

@@ -1,0 +1,30 @@
+; NBA Live 2001 fixes: settings. The launcher copies this file to nba2001fix.ini on the first start;
+; your nba2001fix.ini is never replaced by an update.
+
+[launcher]
+; Exe=nbawin.exe
+; Args=
+; Log=0
+
+[core]
+; Log=0            logs\<session>\core.log (Debug build: on)
+; ThrashLog=0      Debug build: log the game's calls to dx7z.dll (logs\thrash_log.txt)
+; LogFileOpens=0   Debug build: list every file the game opens
+; DittyFix=1        original-game fault fixed: a crash going into a match when the organ stings were not set up; 0 = as the original
+; DeviceInfoFix=1   original-game fault fixed: poor motion in a match, the game asked Windows to describe its input devices every frame; 0 = original
+; CpuSpeedFix=1     original-game fault fixed: intro movie with every other line dark on processors of 2.15 GHz and up; 0 = original
+; FocusFix=1        Alt+Tab and the Windows key work: the game no longer swallows them or pulls itself back to the front; 0 = original
+; BlockWinKey=1     the Windows keys do nothing while the game is in front; 0 = they open the Start menu (needs FocusFix=1)
+; ControllerFix=1   only game controllers that are plugged in are given to the game (Windows lists old and absent ones too); 0 = original
+; CrashReport=1     if the game crashes, logs\<session>\crash.txt says where; 0 = off
+
+[ddraw]
+; Log=0            logs\<session>\ddraw.log (Debug build: on)
+; FullScreen=1     1 = borderless window over the desktop, 4:3 picture centred; 0 = a window of the game's size
+; CompressedTextures=1   1 = the game's compressed (DXT) textures go to the graphics card as they are; 0 = not offered
+; ScreenshotKey=1  Page Down saves the picture to screenshots\ in the game folder (BMP); 0 = off
+; FpsKey=1         Ctrl+F11 shows or hides the frames-per-second number; 0 = off
+; ShowFps=0        1 = the number is shown from the start
+; MaxFps=60        frames a second at most, as the original waited for the display; 0 = no limit
+; CallLog=0        Debug build: 1 = every DirectX 7 call of the game's renderer is logged by ddrawlog.dll
+;                  to logs\ddraw_log.txt (large and slow; for fault finding)
