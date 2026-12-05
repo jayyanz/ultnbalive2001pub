@@ -18,6 +18,21 @@
 ; ControllerFix=1   only game controllers that are plugged in are given to the game (Windows lists old and absent ones too); 0 = original
 ; CrashReport=1     if the game crashes, logs\<session>\crash.txt says where; 0 = off
 
+[sound]
+; Sdl=1            sound through SDL3 (SDL3.dll in the game folder); 0 = the game's own DirectSound
+; LatencyMs=40     how much sound is kept ahead, in milliseconds (20 to 250); raise it if the sound crackles
+; Driver=          an SDL audio driver by name, for tests (dummy plays into nothing, disk writes a file)
+; DiskFile=        where the disk driver writes
+
+[pads]
+; Sdl=1            game pads through SDL3 (SDL3.dll in the game folder), up to four; 0 = DirectInput's own joysticks
+; DeadZone=0       how far a stick must move before it counts, in per cent, on top of the game's own
+; Extras=1         Cross, Circle, Square or Start skips the start-up movies; Cross, Circle or Square ends an
+;                  automatic replay or a cut scene; 0 = off
+; Rumble=1         the pad of the player involved rumbles on dunks, rim hangs, blocks, knocks and falls; 0 = off
+; RumbleStrength=100   how strong, in per cent (up to 200)
+; TestPad=         Debug build: a file that drives an SDL virtual pad, for the test harness
+
 [ddraw]
 ; Log=0            logs\<session>\ddraw.log (Debug build: on)
 ; FullScreen=1     1 = borderless window over the desktop, 4:3 picture centred; 0 = a window of the game's size

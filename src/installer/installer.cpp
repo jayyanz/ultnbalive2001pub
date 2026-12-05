@@ -8,7 +8,7 @@
  *     its data and the manual as PDFs, none of them game files).
  *  2. Copies every game folder and root game file (the original setup's Custom set, all
  *     components), keeping the layout; skips the disc-only files (setup, DirectX, Support,
- *     autorun launcher, uninstaller, SafeDisc files, the disc's nbawin.exe, and the later
+ *     autorun launcher and its autorun folder, uninstaller, SafeDisc files, the disc's nbawin.exe, and the later
  *     pressing's automenu.*, ndat and eDocs). Read-only
  *     flags from the disc are cleared and file times kept. Every copy is checked by size.
  *  3. Makes the folders that are empty on the disc (media, saves, db and stat folders).
@@ -23,7 +23,9 @@
  *   5 copy failed, 6 not enough space.
  *
  * Restricted C++ (src/README.md): msvcrt only, Windows 98 functions only (newer ones
- * looked up at run time), ANSI file APIs.
+ * looked up at run time), ANSI file APIs. C++ style level 1 (Release 3): namespace
+ * nba2001::setup, classes Log, FileList, Installer and SetupWindow, handles closed by the
+ * wrappers of common/nba2001_types.h. WinMain keeps its C name through <windows.h>.
  */
 #include "nba2001_cxx.h"
 #include <windows.h>
@@ -35,81 +37,90 @@
 #include <string.h>
 #include <stdarg.h>
 #include "nba2001_build.h"
-
-NBA2001_C_BEGIN
-
+#include "nba2001_types.h"
 #include "nba2001_sha256.h"
 #include "nba2001_exe.h"
 
-#define APP_TITLE "NBA Live 2001 fix: install from disc"
+namespace nba2001 {
+namespace setup {
+
+constexpr char kAppTitle[] = "NBA Live 2001 fix: install from disc";
+
+/* the /quiet exit codes */
+enum Result { kDone = 0, kBadArguments = 1, kNotTheDisc = 2, kExeRefused = 3, kTargetProblem = 4, kCopyFailed = 5, kNoSpace = 6 };
+
+/* messages from the worker thread to the window */
+constexpr UINT kMsgProgress = WM_APP + 1, kMsgStatus = WM_APP + 2, kMsgFinished = WM_APP + 3;
 
 /* ------------------------------------------------------------------------- */
 /* Disc layout knowledge (our own lists: names only, no EA content)          */
 /* ------------------------------------------------------------------------- */
 
 /* the disc must have all of these (relative to the disc's game root) */
-static const char *const k_disc_marks[] = {
-    "cscripts\\xpaths.cfg", "dx7z.dll", "setup\\setup.inx", "db\\origdb\\PLAYERS.DBF", NULL };
+constexpr const char *kDiscMarks[] = {
+    "cscripts\\xpaths.cfg", "dx7z.dll", "setup\\setup.inx", "db\\origdb\\PLAYERS.DBF" };
 
 /* top-level folders on the disc that are never installed */
-static const char *const k_skip_dirs[] = {
+constexpr const char *kSkipDirs[] = {
     "setup", "directx", "support",
-    "ndat", "edocs",    /* later pressing only: the CD menu's data, the manual as PDFs and Acrobat Reader */
-    NULL };
+    "autorun",          /* the disc's AutoRun menu art (114 files); the game never opens it (the project owner's choice, 4 Dec 2026) */
+    "ndat", "edocs" };  /* later pressing only: the CD menu's data, the manual as PDFs and Acrobat Reader */
 
 /* top-level files on the disc that are never installed (lower case) */
-static const char *const k_skip_files[] = {
+constexpr const char *kSkipFiles[] = {
     "nbawin.exe",       /* SafeDisc exe; the user's NLSC exe is installed instead */
     "autorun.exe", "autorun.inf", "nba_uninst.exe", "nbawin.ico",
     "secdrv.sys", "drvmgt.dll",                        /* SafeDisc */
-    "automenu.exe", "automenu.apm", "automenu.ico",    /* later pressing only: the CD menu program */
-    NULL };
+    "automenu.exe", "automenu.apm", "automenu.ico" };  /* later pressing only: the CD menu program */
 
 /* folders that must exist after the install (empty on the disc, or used by the game) */
-static const char *const k_make_dirs[] = {
+constexpr const char *kMakeDirs[] = {
     "media", "saves", "userfaces", "db", "db\\curdb", "db\\dbtemp", "db\\temp", "db\\profiles",
-    "db\\workdb", "stat", "stat\\player", "stat\\team", "stat\\user", "logs", NULL };
+    "db\\workdb", "stat", "stat\\player", "stat\\team", "stat\\user", "logs" };
 
-static int skip_top_file(const char *name)
+static bool skip_top_file(const char *name)
 {
     char low[MAX_PATH];
     size_t n = strlen(name), i;
-    if (n >= sizeof low) return 0;
+    if (n >= sizeof low) return false;
     for (i = 0; i <= n; i++) low[i] = (char)tolower((unsigned char)name[i]);
-    for (i = 0; k_skip_files[i]; i++) if (!strcmp(low, k_skip_files[i])) return 1;
+    for (const char *f : kSkipFiles) if (!strcmp(low, f)) return true;
     /* SafeDisc 00000001.TMP / 00000002.TMP, setup bitmaps 00000409.016 / 00001009.256 */
     if (n == 12 && low[8] == '.' && strspn(low, "0123456789") == 8 &&
-        (!strcmp(low + 9, "tmp") || !strcmp(low + 9, "016") || !strcmp(low + 9, "256"))) return 1;
-    return 0;
+        (!strcmp(low + 9, "tmp") || !strcmp(low + 9, "016") || !strcmp(low + 9, "256"))) return true;
+    return false;
 }
 
-static int skip_top_dir(const char *name)
+static bool skip_top_dir(const char *name)
 {
-    int i;
-    for (i = 0; k_skip_dirs[i]; i++) if (!lstrcmpiA(name, k_skip_dirs[i])) return 1;
-    return 0;
+    for (const char *d : kSkipDirs) if (!lstrcmpiA(name, d)) return true;
+    return false;
 }
 
 /* ------------------------------------------------------------------------- */
 /* Small helpers                                                             */
 /* ------------------------------------------------------------------------- */
 
-static FILE *g_log;
-static int g_quiet;
-static HWND g_wnd;
-static volatile LONG g_cancel;
+/* logs\install.log: a time and a line per call; nothing is written until it is opened */
+class Log {
+public:
+    bool open(const char *path) { return file_.open(path, "w"); }
+    void close() { file_.close(); }
+    void line(const char *fmt, ...)
+    {
+        va_list ap;
+        SYSTEMTIME t;
+        if (!file_.ok()) return;
+        GetLocalTime(&t);
+        fprintf(file_.get(), "%02d:%02d:%02d ", t.wHour, t.wMinute, t.wSecond);
+        va_start(ap, fmt); vfprintf(file_.get(), fmt, ap); va_end(ap);
+        fputc('\n', file_.get());
+        fflush(file_.get());
+    }
 
-static void lg(const char *fmt, ...)
-{
-    va_list ap;
-    SYSTEMTIME t;
-    if (!g_log) return;
-    GetLocalTime(&t);
-    fprintf(g_log, "%02d:%02d:%02d ", t.wHour, t.wMinute, t.wSecond);
-    va_start(ap, fmt); vfprintf(g_log, fmt, ap); va_end(ap);
-    fputc('\n', g_log);
-    fflush(g_log);
-}
+private:
+    CFile file_;
+};
 
 static void path_join(char *out, size_t cap, const char *a, const char *b)
 {
@@ -125,20 +136,20 @@ static void strip_slash(char *p)
     while (n > 3 && (p[n - 1] == '\\' || p[n - 1] == '/')) p[--n] = 0;
 }
 
-static int is_file(const char *p)
+static bool is_file(const char *p)
 {
     DWORD a = GetFileAttributesA(p);
     return a != INVALID_FILE_ATTRIBUTES && !(a & FILE_ATTRIBUTE_DIRECTORY);
 }
 
-static int is_dir(const char *p)
+static bool is_dir(const char *p)
 {
     DWORD a = GetFileAttributesA(p);
     return a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY);
 }
 
 /* create a folder and any missing parents */
-static int make_dirs(const char *path)
+static bool make_dirs(const char *path)
 {
     char tmp[MAX_PATH];
     size_t i, n;
@@ -155,140 +166,11 @@ static int make_dirs(const char *path)
         if (tmp[i] == '\\' || tmp[i] == '/' || tmp[i] == 0) {
             char c = tmp[i];
             tmp[i] = 0;
-            if (!is_dir(tmp) && !CreateDirectoryA(tmp, NULL) && GetLastError() != ERROR_ALREADY_EXISTS) return 0;
+            if (!is_dir(tmp) && !CreateDirectoryA(tmp, NULL) && GetLastError() != ERROR_ALREADY_EXISTS) return false;
             tmp[i] = c;
         }
     }
     return is_dir(path);
-}
-
-/* the disc's game root: the folder itself, or \NBA2001-style subfolders are not used on this disc */
-static int is_disc(const char *src)
-{
-    char p[MAX_PATH];
-    int i;
-    for (i = 0; k_disc_marks[i]; i++) {
-        path_join(p, sizeof p, src, k_disc_marks[i]);
-        if (!is_file(p)) { lg("source check: %s missing", p); return 0; }
-    }
-    return 1;
-}
-
-/* first CD/DVD drive (a mounted ISO counts) that holds the disc, or "" */
-static void find_disc_drive(char *out, size_t cap)
-{
-    char drives[256], *d;
-    out[0] = 0;
-    if (!GetLogicalDriveStringsA(sizeof drives, drives)) return;
-    for (d = drives; *d; d += strlen(d) + 1) {
-        if (GetDriveTypeA(d) != DRIVE_CDROM) continue;
-        if (is_disc(d)) { _snprintf(out, cap, "%s", d); out[cap - 1] = 0; return; }
-    }
-}
-
-/* ------------------------------------------------------------------------- */
-/* File list                                                                 */
-/* ------------------------------------------------------------------------- */
-
-typedef struct { char rel[MAX_PATH]; DWORD size; int dir; } entry_t;
-static entry_t *g_list;
-static int g_count, g_cap;
-static unsigned long long g_total;
-
-static int add_entry(const char *rel, DWORD size, int dir)
-{
-    if (g_count == g_cap) {
-        int nc = g_cap ? g_cap * 2 : 1024;
-        entry_t *n = (entry_t *)realloc(g_list, nc * sizeof(entry_t));
-        if (!n) return 0;
-        g_list = n; g_cap = nc;
-    }
-    _snprintf(g_list[g_count].rel, MAX_PATH, "%s", rel); g_list[g_count].rel[MAX_PATH - 1] = 0;
-    g_list[g_count].size = size; g_list[g_count].dir = dir;
-    g_count++;
-    if (!dir) g_total += size;
-    return 1;
-}
-
-/* walk src\rel; depth 0 is the disc root, where the skip lists apply */
-static int scan(const char *src, const char *rel, int depth)
-{
-    char pat[MAX_PATH], base[MAX_PATH], sub[MAX_PATH];
-    WIN32_FIND_DATAA fd;
-    HANDLE h;
-    if (rel[0]) path_join(base, sizeof base, src, rel); else _snprintf(base, sizeof base, "%s", src);
-    path_join(pat, sizeof pat, base, "*");
-    h = FindFirstFileA(pat, &fd);
-    if (h == INVALID_HANDLE_VALUE) { lg("scan: cannot list %s (error %lu)", base, GetLastError()); return 0; }
-    do {
-        if (!strcmp(fd.cFileName, ".") || !strcmp(fd.cFileName, "..")) continue;
-        if (rel[0]) path_join(sub, sizeof sub, rel, fd.cFileName); else _snprintf(sub, sizeof sub, "%s", fd.cFileName);
-        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
-            if (depth == 0 && skip_top_dir(fd.cFileName)) { lg("skip folder (disc only): %s", sub); continue; }
-            if (!add_entry(sub, 0, 1) || !scan(src, sub, depth + 1)) { FindClose(h); return 0; }
-        } else {
-            if (depth == 0 && skip_top_file(fd.cFileName)) { lg("skip file (disc only): %s", sub); continue; }
-            if (fd.nFileSizeHigh) { lg("scan: %s is over 4 GB, not a game file", sub); FindClose(h); return 0; }
-            if (!add_entry(sub, fd.nFileSizeLow, 0)) { FindClose(h); return 0; }
-        }
-    } while (FindNextFileA(h, &fd));
-    FindClose(h);
-    return 1;
-}
-
-/* ------------------------------------------------------------------------- */
-/* Copy                                                                      */
-/* ------------------------------------------------------------------------- */
-
-static unsigned long long g_done;
-static unsigned char g_buf[1 << 20];
-
-static void progress(void)
-{
-    if (g_wnd && g_total) PostMessageA(g_wnd, WM_APP + 1, (WPARAM)(g_done * 1000 / g_total), 0);
-}
-
-static void status(const char *fmt, ...)
-{
-    char *s = (char *)malloc(512);
-    va_list ap;
-    if (!s) return;
-    va_start(ap, fmt); _vsnprintf(s, 512, fmt, ap); va_end(ap);
-    s[511] = 0;
-    if (g_wnd) PostMessageA(g_wnd, WM_APP + 2, 0, (LPARAM)s); else free(s);
-}
-
-/* copy one file; keeps the source's times, clears read-only, checks the size */
-static int copy_file(const char *from, const char *to, DWORD expect)
-{
-    HANDLE in, out;
-    FILETIME c, a, w;
-    DWORD rd, wr, total = 0;
-    int ok = 1;
-    in = CreateFileA(from, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, NULL);
-    if (in == INVALID_HANDLE_VALUE) { lg("copy: cannot open %s (error %lu)", from, GetLastError()); return 0; }
-    SetFileAttributesA(to, FILE_ATTRIBUTE_NORMAL);   /* an earlier install may have left it read-only */
-    out = CreateFileA(to, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-    if (out == INVALID_HANDLE_VALUE) { lg("copy: cannot create %s (error %lu)", to, GetLastError()); CloseHandle(in); return 0; }
-    for (;;) {
-        if (g_cancel) { ok = 0; break; }
-        if (!ReadFile(in, g_buf, sizeof g_buf, &rd, NULL)) { lg("copy: read error in %s (error %lu)", from, GetLastError()); ok = 0; break; }
-        if (!rd) break;
-        if (!WriteFile(out, g_buf, rd, &wr, NULL) || wr != rd) { lg("copy: write error in %s (error %lu)", to, GetLastError()); ok = 0; break; }
-        total += rd; g_done += rd;
-        progress();
-    }
-    if (ok && GetFileTime(in, &c, &a, &w)) SetFileTime(out, &c, &a, &w);
-    CloseHandle(in);
-    CloseHandle(out);
-    if (ok && total != expect) { lg("copy: %s is %lu bytes, expected %lu", to, total, expect); ok = 0; }
-    if (ok && GetFileAttributesA(to) != INVALID_FILE_ATTRIBUTES) {
-        HANDLE chk = CreateFileA(to, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
-        if (chk == INVALID_HANDLE_VALUE || GetFileSize(chk, NULL) != expect) { lg("copy: size check failed for %s", to); ok = 0; }
-        if (chk != INVALID_HANDLE_VALUE) CloseHandle(chk);
-    }
-    if (!ok) DeleteFileA(to);
-    return ok;
 }
 
 /* free bytes on the target's drive (GetDiskFreeSpaceExA where it exists: Windows 95 OSR2 and later) */
@@ -306,346 +188,574 @@ static unsigned long long free_space(const char *target)
 }
 
 /* ------------------------------------------------------------------------- */
+/* File list                                                                 */
+/* ------------------------------------------------------------------------- */
+
+/* what the disc holds that is to be installed: folders and files, in copy order */
+class FileList {
+public:
+    struct Entry { char rel[MAX_PATH]; DWORD size; int dir; };
+
+    explicit FileList(Log &log) : log_(log), total_(0) {}
+
+    int count() const { return items_.count(); }
+    const Entry &operator[](int i) const { return items_[i]; }
+    unsigned long long total() const { return total_; }      /* bytes of all files */
+    void clear() { items_.clear(); total_ = 0; }
+
+    /* walk src\rel; depth 0 is the disc root, where the skip lists apply */
+    bool scan(const char *src, const char *rel = "", int depth = 0)
+    {
+        char pat[MAX_PATH], base[MAX_PATH], sub[MAX_PATH];
+        WIN32_FIND_DATAA fd;
+        if (rel[0]) path_join(base, sizeof base, src, rel); else _snprintf(base, sizeof base, "%s", src);
+        path_join(pat, sizeof pat, base, "*");
+        FindHandle find(pat, &fd);
+        if (!find.ok()) { log_.line("scan: cannot list %s (error %lu)", base, GetLastError()); return false; }
+        do {
+            if (!strcmp(fd.cFileName, ".") || !strcmp(fd.cFileName, "..")) continue;
+            if (rel[0]) path_join(sub, sizeof sub, rel, fd.cFileName); else _snprintf(sub, sizeof sub, "%s", fd.cFileName);
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+                if (depth == 0 && skip_top_dir(fd.cFileName)) { log_.line("skip folder (disc only): %s", sub); continue; }
+                if (!add(sub, 0, 1) || !scan(src, sub, depth + 1)) return false;
+            } else {
+                if (depth == 0 && skip_top_file(fd.cFileName)) { log_.line("skip file (disc only): %s", sub); continue; }
+                if (fd.nFileSizeHigh) { log_.line("scan: %s is over 4 GB, not a game file", sub); return false; }
+                if (!add(sub, fd.nFileSizeLow, 0)) return false;
+            }
+        } while (find.next(&fd));
+        return true;
+    }
+
+private:
+    bool add(const char *rel, DWORD size, int dir)
+    {
+        Entry *e = items_.add();
+        if (!e) return false;
+        _snprintf(e->rel, MAX_PATH, "%s", rel); e->rel[MAX_PATH - 1] = 0;
+        e->size = size; e->dir = dir;
+        if (!dir) total_ += size;
+        return true;
+    }
+
+    Log &log_;
+    Array<Entry> items_;
+    unsigned long long total_;
+};
+
+/* ------------------------------------------------------------------------- */
 /* The install                                                               */
 /* ------------------------------------------------------------------------- */
 
-typedef struct { char source[MAX_PATH], target[MAX_PATH], exe[MAX_PATH]; int overwrite; } job_t;
-static job_t g_job;
-static char g_msg[1024];   /* final message for the user */
+/* copy buffer: at namespace scope so it stays out of the file (see common/nba2001_sha256.h) */
+static unsigned char g_copy_buf[1 << 20];
 
-static int exe_message(int kind)
-{
-    switch (kind) {
-    case EXE_NLSC: return 0;
-    case EXE_UNREADABLE:
-        _snprintf(g_msg, sizeof g_msg, "The nbawin.exe you chose could not be read.");
-        return 1;
-    case EXE_RETAIL:
-        _snprintf(g_msg, sizeof g_msg,
-            "This nbawin.exe is the one from the disc. It is protected with SafeDisc, which cannot run on "
-            "Windows 10 or 11.\n\nUse the NBA Live Series Center \"NBA Live 2001 Windows 10 Fix\" nbawin.exe "
-            "(for owners of the original disc, from www.nba-live.com).");
-        return 1;
-    case EXE_CRACKED:
-        _snprintf(g_msg, sizeof g_msg,
-            "This nbawin.exe is the disc's exe with a third-party crack loader added. It is not supported.\n\n"
-            "Use the NBA Live Series Center \"NBA Live 2001 Windows 10 Fix\" nbawin.exe "
-            "(for owners of the original disc, from www.nba-live.com).");
-        return 1;
-    default:
-        _snprintf(g_msg, sizeof g_msg,
-            "This nbawin.exe is not one these fixes know (3,575,808 bytes expected).\n\n"
-            "Use the NBA Live Series Center \"NBA Live 2001 Windows 10 Fix\" nbawin.exe "
-            "(for owners of the original disc, from www.nba-live.com).");
-        return 1;
-    }
-}
-
-/* returns the /quiet exit code: 0 done */
-static int run_install(void)
-{
-    job_t *j = &g_job;
-    char from[MAX_PATH], to[MAX_PATH], hex[65], logp[MAX_PATH];
-    DWORD size;
-    int i, kind;
-    unsigned long long need, have;
-
-    g_msg[0] = 0; g_count = 0; g_total = 0; g_done = 0;
-    strip_slash(j->source); strip_slash(j->target);
-
-    /* target and log first, so every later step is logged there */
-    if (strlen(j->target) <= 3 || !(j->target[1] == ':' || (j->target[0] == '\\' && j->target[1] == '\\'))) {
-        _snprintf(g_msg, sizeof g_msg, "Choose a full path for the install folder, not a drive root (for example C:\\Games\\NBA Live 2001).");
-        return 4;
-    }
-    path_join(to, sizeof to, j->target, "logs");
-    if (!make_dirs(to)) {
-        _snprintf(g_msg, sizeof g_msg, "The install folder could not be created:\n%s", j->target);
-        return 4;
-    }
-    path_join(logp, sizeof logp, to, "install.log");
-    g_log = fopen(logp, "w");
-    lg("%s %s", APP_TITLE, NBA2001_VERSION_LINE);
-    lg("source %s", j->source);
-    lg("target %s", j->target);
-    lg("exe    %s", j->exe);
-
-    status("Checking the disc...");
-    if (!is_disc(j->source)) {
-        _snprintf(g_msg, sizeof g_msg, "This is not the NBA Live 2001 PC disc:\n%s\n\nChoose the disc drive, the mounted ISO, "
-                  "or a folder with a full copy of the disc.", j->source);
-        return 2;
+/* One install: the paths chosen, the work, and the final message for the user. */
+class Installer {
+public:
+    Installer() : overwrite(0), list_(log_), done_(0), wnd_(NULL), cancel_(0)
+    {
+        source[0] = target[0] = exe[0] = 0; msg_[0] = 0;
     }
 
-    status("Checking nbawin.exe...");
-    kind = exe_identify(j->exe, &size, hex);
-    lg("exe check: %lu bytes, SHA-256 %s, kind %d", size, kind ? hex : "-", kind);
-    if (exe_message(kind)) { lg("exe refused"); return 3; }
+    char source[MAX_PATH], target[MAX_PATH], exe[MAX_PATH];
+    int overwrite;
 
-    status("Listing the disc...");
-    if (!scan(j->source, "", 0)) { _snprintf(g_msg, sizeof g_msg, "The disc could not be read (see logs\\install.log)."); return 5; }
-    need = g_total + EXE_NLSC_SIZE;
-    have = free_space(j->target);
-    lg("%d folders and files, %llu bytes to copy; %llu bytes free", g_count, need, have);
-    if (have < need + (16ull << 20)) {
-        _snprintf(g_msg, sizeof g_msg, "Not enough free space: %llu MB needed, %llu MB free.", (need >> 20) + 16, have >> 20);
-        return 6;
-    }
+    const char *message() const { return msg_; }
+    Log &log() { return log_; }
+    void set_window(HWND w) { wnd_ = w; }             /* where progress and status are posted */
+    void cancel() { InterlockedExchange(&cancel_, 1); }
+    void reset_cancel() { cancel_ = 0; }
 
-    for (i = 0; i < g_count; i++) {
-        entry_t *e = &g_list[i];
-        if (g_cancel) { _snprintf(g_msg, sizeof g_msg, "Cancelled. The folder holds a partial install."); lg("cancelled"); return 5; }
-        path_join(from, sizeof from, j->source, e->rel);
-        path_join(to, sizeof to, j->target, e->rel);
-        if (e->dir) {
-            if (!make_dirs(to)) { lg("cannot create %s (error %lu)", to, GetLastError()); _snprintf(g_msg, sizeof g_msg, "Could not create %s", to); return 5; }
-            continue;
+    /* the disc's game root: the folder itself, or \NBA2001-style subfolders are not used on this disc */
+    bool is_disc(const char *src)
+    {
+        char p[MAX_PATH];
+        for (const char *mark : kDiscMarks) {
+            path_join(p, sizeof p, src, mark);
+            if (!is_file(p)) { log_.line("source check: %s missing", p); return false; }
         }
-        status("Copying %s", e->rel);
-        if (!copy_file(from, to, e->size)) {
-            if (g_cancel) { _snprintf(g_msg, sizeof g_msg, "Cancelled. The folder holds a partial install."); lg("cancelled"); return 5; }
-            _snprintf(g_msg, sizeof g_msg, "Could not copy %s\n\nSee logs\\install.log in the install folder.", e->rel);
-            return 5;
+        return true;
+    }
+
+    /* first CD/DVD drive (a mounted ISO counts) that holds the disc, or "" */
+    void find_disc_drive(char *out, size_t cap)
+    {
+        char drives[256], *d;
+        out[0] = 0;
+        if (!GetLogicalDriveStringsA(sizeof drives, drives)) return;
+        for (d = drives; *d; d += strlen(d) + 1) {
+            if (GetDriveTypeA(d) != DRIVE_CDROM) continue;
+            if (is_disc(d)) { _snprintf(out, cap, "%s", d); out[cap - 1] = 0; return; }
         }
     }
-    lg("copied %d entries, %llu bytes", g_count, g_total);
 
-    for (i = 0; k_make_dirs[i]; i++) {
-        path_join(to, sizeof to, j->target, k_make_dirs[i]);
-        if (!make_dirs(to)) { lg("cannot create %s", to); _snprintf(g_msg, sizeof g_msg, "Could not create %s", to); return 5; }
+    /* returns the /quiet exit code: 0 done */
+    Result run()
+    {
+        char from[MAX_PATH], to[MAX_PATH], hex[65], logp[MAX_PATH];
+        DWORD size;
+        int i;
+        exe::Kind kind;
+        unsigned long long need, have;
+
+        msg_[0] = 0; list_.clear(); done_ = 0;
+        strip_slash(source); strip_slash(target);
+
+        /* target and log first, so every later step is logged there */
+        if (strlen(target) <= 3 || !(target[1] == ':' || (target[0] == '\\' && target[1] == '\\'))) {
+            say("Choose a full path for the install folder, not a drive root (for example C:\\Games\\NBA Live 2001).");
+            return kTargetProblem;
+        }
+        path_join(to, sizeof to, target, "logs");
+        if (!make_dirs(to)) {
+            say("The install folder could not be created:\n%s", target);
+            return kTargetProblem;
+        }
+        path_join(logp, sizeof logp, to, "install.log");
+        log_.open(logp);
+        log_.line("%s %s", kAppTitle, NBA2001_VERSION_LINE);
+        log_.line("source %s", source);
+        log_.line("target %s", target);
+        log_.line("exe    %s", exe);
+
+        status("Checking the disc...");
+        if (!is_disc(source)) {
+            say("This is not the NBA Live 2001 PC disc:\n%s\n\nChoose the disc drive, the mounted ISO, "
+                "or a folder with a full copy of the disc.", source);
+            return kNotTheDisc;
+        }
+
+        status("Checking nbawin.exe...");
+        kind = exe::identify(exe, &size, hex);
+        log_.line("exe check: %lu bytes, SHA-256 %s, kind %d", size, kind ? hex : "-", kind);
+        if (exe_refused(kind)) { log_.line("exe refused"); return kExeRefused; }
+
+        status("Listing the disc...");
+        if (!list_.scan(source)) { say("The disc could not be read (see logs\\install.log)."); return kCopyFailed; }
+        need = list_.total() + exe::kNlscSize;
+        have = free_space(target);
+        log_.line("%d folders and files, %llu bytes to copy; %llu bytes free", list_.count(), need, have);
+        if (have < need + (16ull << 20)) {
+            say("Not enough free space: %llu MB needed, %llu MB free.", (need >> 20) + 16, have >> 20);
+            return kNoSpace;
+        }
+
+        for (i = 0; i < list_.count(); i++) {
+            const FileList::Entry &e = list_[i];
+            if (cancel_) return cancelled();
+            path_join(from, sizeof from, source, e.rel);
+            path_join(to, sizeof to, target, e.rel);
+            if (e.dir) {
+                if (!make_dirs(to)) { log_.line("cannot create %s (error %lu)", to, GetLastError()); say("Could not create %s", to); return kCopyFailed; }
+                continue;
+            }
+            status("Copying %s", e.rel);
+            if (!copy_file(from, to, e.size)) {
+                if (cancel_) return cancelled();
+                say("Could not copy %s\n\nSee logs\\install.log in the install folder.", e.rel);
+                return kCopyFailed;
+            }
+        }
+        log_.line("copied %d entries, %llu bytes", list_.count(), list_.total());
+
+        for (const char *d : kMakeDirs) {
+            path_join(to, sizeof to, target, d);
+            if (!make_dirs(to)) { log_.line("cannot create %s", to); say("Could not create %s", to); return kCopyFailed; }
+        }
+
+        status("Copying nbawin.exe...");
+        path_join(to, sizeof to, target, "nbawin.exe");
+        if (lstrcmpiA(exe, to)) {
+            if (!copy_file(exe, to, exe::kNlscSize)) { say("Could not copy nbawin.exe."); return kCopyFailed; }
+        }
+        kind = exe::identify(to, &size, hex);
+        if (kind != exe::Nlsc) { log_.line("installed nbawin.exe failed its check"); say("The installed nbawin.exe failed its check."); return kCopyFailed; }
+
+        log_.line("install complete");
+        say("NBA Live 2001 is installed in:\n%s\n\nNothing was written to the registry.", target);
+        return kDone;
     }
 
-    status("Copying nbawin.exe...");
-    path_join(to, sizeof to, j->target, "nbawin.exe");
-    if (lstrcmpiA(j->exe, to)) {
-        if (!copy_file(j->exe, to, EXE_NLSC_SIZE)) { _snprintf(g_msg, sizeof g_msg, "Could not copy nbawin.exe."); return 5; }
+private:
+    /* the final message for the user */
+    void say(const char *fmt, ...)
+    {
+        va_list ap;
+        va_start(ap, fmt); _vsnprintf(msg_, sizeof msg_, fmt, ap); va_end(ap);
     }
-    kind = exe_identify(to, &size, hex);
-    if (kind != EXE_NLSC) { lg("installed nbawin.exe failed its check"); _snprintf(g_msg, sizeof g_msg, "The installed nbawin.exe failed its check."); return 5; }
 
-    lg("install complete");
-    _snprintf(g_msg, sizeof g_msg, "NBA Live 2001 is installed in:\n%s\n\nNothing was written to the registry.", j->target);
-    return 0;
-}
+    Result cancelled()
+    {
+        say("Cancelled. The folder holds a partial install.");
+        log_.line("cancelled");
+        return kCopyFailed;
+    }
 
-static DWORD WINAPI worker(LPVOID p)
-{
-    int rc = run_install();
-    (void)p;
-    if (g_log) { fclose(g_log); g_log = NULL; }
-    PostMessageA(g_wnd, WM_APP + 3, (WPARAM)rc, 0);
-    return 0;
-}
+    /* true (with the message set) for every exe but the NLSC one */
+    bool exe_refused(exe::Kind kind)
+    {
+        switch (kind) {
+        case exe::Nlsc: return false;
+        case exe::Unreadable:
+            say("The nbawin.exe you chose could not be read.");
+            return true;
+        case exe::Retail:
+            say("This nbawin.exe is the one from the disc. It is protected with SafeDisc, which cannot run on "
+                "Windows 10 or 11.\n\nUse the NBA Live Series Center \"NBA Live 2001 Windows 10 Fix\" nbawin.exe "
+                "(for owners of the original disc, from www.nba-live.com).");
+            return true;
+        case exe::Cracked:
+            say("This nbawin.exe is the disc's exe with a third-party crack loader added. It is not supported.\n\n"
+                "Use the NBA Live Series Center \"NBA Live 2001 Windows 10 Fix\" nbawin.exe "
+                "(for owners of the original disc, from www.nba-live.com).");
+            return true;
+        default:
+            say("This nbawin.exe is not one these fixes know (3,575,808 bytes expected).\n\n"
+                "Use the NBA Live Series Center \"NBA Live 2001 Windows 10 Fix\" nbawin.exe "
+                "(for owners of the original disc, from www.nba-live.com).");
+            return true;
+        }
+    }
+
+    void progress()
+    {
+        if (wnd_ && list_.total()) PostMessageA(wnd_, kMsgProgress, (WPARAM)(done_ * 1000 / list_.total()), 0);
+    }
+
+    /* a line for the window's status text; the window frees it */
+    void status(const char *fmt, ...)
+    {
+        char *s = (char *)malloc(512);
+        va_list ap;
+        if (!s) return;
+        va_start(ap, fmt); _vsnprintf(s, 512, fmt, ap); va_end(ap);
+        s[511] = 0;
+        if (wnd_) PostMessageA(wnd_, kMsgStatus, 0, (LPARAM)s); else free(s);
+    }
+
+    /* copy one file; keeps the source's times, clears read-only, checks the size */
+    bool copy_file(const char *from, const char *to, DWORD expect)
+    {
+        unsigned char *const buf = g_copy_buf;
+        FILETIME c, a, w;
+        DWORD rd, wr, total = 0;
+        bool ok = true;
+        Handle in(CreateFileA(from, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, NULL));
+        if (!in.ok()) { log_.line("copy: cannot open %s (error %lu)", from, GetLastError()); return false; }
+        SetFileAttributesA(to, FILE_ATTRIBUTE_NORMAL);   /* an earlier install may have left it read-only */
+        Handle out(CreateFileA(to, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL));
+        if (!out.ok()) { log_.line("copy: cannot create %s (error %lu)", to, GetLastError()); return false; }
+        for (;;) {
+            if (cancel_) { ok = false; break; }
+            if (!ReadFile(in, buf, sizeof g_copy_buf, &rd, NULL)) { log_.line("copy: read error in %s (error %lu)", from, GetLastError()); ok = false; break; }
+            if (!rd) break;
+            if (!WriteFile(out, buf, rd, &wr, NULL) || wr != rd) { log_.line("copy: write error in %s (error %lu)", to, GetLastError()); ok = false; break; }
+            total += rd; done_ += rd;
+            progress();
+        }
+        if (ok && GetFileTime(in, &c, &a, &w)) SetFileTime(out, &c, &a, &w);
+        in.close();
+        out.close();
+        if (ok && total != expect) { log_.line("copy: %s is %lu bytes, expected %lu", to, total, expect); ok = false; }
+        if (ok && GetFileAttributesA(to) != INVALID_FILE_ATTRIBUTES) {
+            Handle chk(CreateFileA(to, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL));
+            if (!chk.ok() || GetFileSize(chk, NULL) != expect) { log_.line("copy: size check failed for %s", to); ok = false; }
+        }
+        if (!ok) DeleteFileA(to);
+        return ok;
+    }
+
+    Log log_;
+    FileList list_;
+    unsigned long long done_;      /* bytes copied so far */
+    HWND wnd_;
+    volatile LONG cancel_;
+    char msg_[1024];
+};
+
+static Installer g_setup;          /* the one install of this run (window and worker thread share it) */
 
 /* ------------------------------------------------------------------------- */
 /* Window                                                                    */
 /* ------------------------------------------------------------------------- */
 
-enum { ID_SRC = 100, ID_SRC_B, ID_DST, ID_DST_B, ID_EXE, ID_EXE_B, ID_GO, ID_CANCEL, ID_BAR, ID_STATUS };
-static HWND h_src, h_dst, h_exe, h_go, h_cancel, h_bar, h_status;
-static int g_busy;
+class SetupWindow {
+public:
+    explicit SetupWindow(Installer &job) : job_(job), wnd_(NULL), busy_(false) {}
 
-static void browse_folder(HWND owner, HWND edit, const char *title)
-{
-    BROWSEINFOA bi;
-    LPITEMIDLIST id;
-    char path[MAX_PATH];
-    IMalloc *m;
-    memset(&bi, 0, sizeof bi);
-    bi.hwndOwner = owner; bi.lpszTitle = title; bi.ulFlags = BIF_RETURNONLYFSDIRS;
-    id = SHBrowseForFolderA(&bi);
-    if (!id) return;
-    if (SHGetPathFromIDListA(id, path)) SetWindowTextA(edit, path);
-    if (SHGetMalloc(&m) == S_OK) { m->lpVtbl->Free(m, id); m->lpVtbl->Release(m); }
-}
+    /* makes and shows the window; false if it could not be made */
+    bool create(HINSTANCE inst, int show)
+    {
+        WNDCLASSA wc;
+        RECT r = { 0, 0, 532, 330 };
+        InitCommonControls();
+        memset(&wc, 0, sizeof wc);
+        wc.lpfnWndProc = proc; wc.hInstance = inst; wc.lpszClassName = "NBA2001Setup";
+        wc.hCursor = LoadCursorA(NULL, (LPCSTR)IDC_ARROW); wc.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);
+        wc.hIcon = LoadIconA(NULL, (LPCSTR)IDI_APPLICATION);
+        RegisterClassA(&wc);
+        AdjustWindowRect(&r, kStyle, FALSE);
+        wnd_ = CreateWindowExA(0, wc.lpszClassName, kAppTitle, kStyle,
+                               CW_USEDEFAULT, CW_USEDEFAULT, r.right - r.left, r.bottom - r.top, NULL, NULL, inst, this);
+        job_.set_window(wnd_);
+        ShowWindow(wnd_, show);
+        return wnd_ != NULL;
+    }
 
-static void browse_exe(HWND owner)
-{
-    OPENFILENAMEA o;
-    char path[MAX_PATH] = "nbawin.exe";
-    memset(&o, 0, sizeof o);
-    o.lStructSize = sizeof o; o.hwndOwner = owner;
-    o.lpstrFilter = "nbawin.exe\0nbawin.exe\0Programs (*.exe)\0*.exe\0";
-    o.lpstrFile = path; o.nMaxFile = sizeof path;
-    o.lpstrTitle = "Choose the NBA Live Series Center Windows 10 Fix nbawin.exe";
-    o.Flags = OFN_FILEMUSTEXIST | OFN_HIDEREADONLY;
-    if (GetOpenFileNameA(&o)) SetWindowTextA(h_exe, path);
-}
+    void message_loop()
+    {
+        MSG msg;
+        while (GetMessageA(&msg, NULL, 0, 0) > 0) {
+            if (IsDialogMessageA(wnd_, &msg)) continue;
+            TranslateMessage(&msg);
+            DispatchMessageA(&msg);
+        }
+    }
 
-static HWND add(HWND p, const char *cls, const char *text, DWORD style, int x, int y, int w, int h, int id)
-{
-    HWND c = CreateWindowExA(!strcmp(cls, "EDIT") ? WS_EX_CLIENTEDGE : 0, cls, text, WS_CHILD | WS_VISIBLE | style,
-                             x, y, w, h, p, (HMENU)(INT_PTR)id, GetModuleHandleA(NULL), NULL);
-    SendMessageA(c, WM_SETFONT, (WPARAM)GetStockObject(DEFAULT_GUI_FONT), TRUE);
-    return c;
-}
+private:
+    static constexpr DWORD kStyle = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
+    enum { ID_SRC = 100, ID_SRC_B, ID_DST, ID_DST_B, ID_EXE, ID_EXE_B, ID_GO, ID_CANCEL, ID_BAR, ID_STATUS };
 
-static void set_busy(int busy)
-{
-    g_busy = busy;
-    EnableWindow(h_go, !busy);
-    EnableWindow(h_src, !busy); EnableWindow(h_dst, !busy); EnableWindow(h_exe, !busy);
-    SetWindowTextA(h_cancel, busy ? "Cancel" : "Close");
-}
+    /* the window's own procedure: hands over to the one window object (there is only ever one;
+       a pointer kept in the window itself would add GetWindowLongA and SetWindowLongA to the imports) */
+    static LRESULT CALLBACK proc(HWND w, UINT m, WPARAM wp, LPARAM lp)
+    {
+        SetupWindow *self = the_window(NULL);
+        if (m == WM_NCCREATE) self = the_window((SetupWindow *)((CREATESTRUCTA *)lp)->lpCreateParams);
+        if (!self) return DefWindowProcA(w, m, wp, lp);
+        self->wnd_ = w;
+        return self->handle(m, wp, lp);
+    }
 
-static LRESULT CALLBACK wndproc(HWND w, UINT m, WPARAM wp, LPARAM lp)
-{
-    switch (m) {
-    case WM_CREATE: {
-        int y = 12;
-        add(w, "STATIC", "NBA Live 2001 disc (drive, mounted ISO or a copy of the disc):", 0, 12, y, 500, 16, 0); y += 18;
-        h_src = add(w, "EDIT", g_job.source, ES_AUTOHSCROLL, 12, y, 420, 22, ID_SRC);
-        add(w, "BUTTON", "Browse...", BS_PUSHBUTTON, 440, y, 80, 22, ID_SRC_B); y += 34;
-        add(w, "STATIC", "Install folder:", 0, 12, y, 500, 16, 0); y += 18;
-        h_dst = add(w, "EDIT", g_job.target, ES_AUTOHSCROLL, 12, y, 420, 22, ID_DST);
-        add(w, "BUTTON", "Browse...", BS_PUSHBUTTON, 440, y, 80, 22, ID_DST_B); y += 34;
-        add(w, "STATIC", "NBA Live Series Center Windows 10 Fix nbawin.exe:", 0, 12, y, 500, 16, 0); y += 18;
-        h_exe = add(w, "EDIT", g_job.exe, ES_AUTOHSCROLL, 12, y, 420, 22, ID_EXE);
-        add(w, "BUTTON", "Browse...", BS_PUSHBUTTON, 440, y, 80, 22, ID_EXE_B); y += 34;
-        add(w, "STATIC", "The full game is copied from the disc. Nothing is written to the registry.", 0, 12, y, 508, 16, 0); y += 24;
-        h_bar = add(w, PROGRESS_CLASSA, "", 0, 12, y, 508, 18, ID_BAR);
-        SendMessageA(h_bar, PBM_SETRANGE, 0, MAKELPARAM(0, 1000)); y += 24;
-        h_status = add(w, "STATIC", "", SS_LEFTNOWORDWRAP, 12, y, 508, 16, ID_STATUS); y += 26;
-        h_go = add(w, "BUTTON", "Install", BS_DEFPUSHBUTTON, 340, y, 85, 26, ID_GO);
-        h_cancel = add(w, "BUTTON", "Close", BS_PUSHBUTTON, 435, y, 85, 26, ID_CANCEL);
+    /* remembers the window object when given one; returns it */
+    static SetupWindow *the_window(SetupWindow *set)
+    {
+        static SetupWindow *window;
+        if (set) window = set;
+        return window;
+    }
+
+    static DWORD WINAPI worker(LPVOID p)
+    {
+        SetupWindow *self = (SetupWindow *)p;
+        Result rc = self->job_.run();
+        self->job_.log().close();
+        PostMessageA(self->wnd_, kMsgFinished, (WPARAM)rc, 0);
         return 0;
     }
-    case WM_COMMAND:
-        switch (LOWORD(wp)) {
-        case ID_SRC_B: browse_folder(w, h_src, "Choose the NBA Live 2001 disc"); break;
-        case ID_DST_B: browse_folder(w, h_dst, "Choose the install folder"); break;
-        case ID_EXE_B: browse_exe(w); break;
-        case ID_GO: {
-            char t[MAX_PATH + 64];
-            GetWindowTextA(h_src, g_job.source, MAX_PATH);
-            GetWindowTextA(h_dst, g_job.target, MAX_PATH);
-            GetWindowTextA(h_exe, g_job.exe, MAX_PATH);
-            if (!g_job.source[0] || !g_job.target[0] || !g_job.exe[0]) {
-                MessageBoxA(w, "Fill in all three: the disc, the install folder and nbawin.exe.", APP_TITLE, MB_ICONINFORMATION);
+
+    HWND add(const char *cls, const char *text, DWORD style, int x, int y, int w, int h, int id)
+    {
+        HWND c = CreateWindowExA(!strcmp(cls, "EDIT") ? WS_EX_CLIENTEDGE : 0, cls, text, WS_CHILD | WS_VISIBLE | style,
+                                 x, y, w, h, wnd_, (HMENU)(INT_PTR)id, GetModuleHandleA(NULL), NULL);
+        SendMessageA(c, WM_SETFONT, (WPARAM)GetStockObject(DEFAULT_GUI_FONT), TRUE);
+        return c;
+    }
+
+    void browse_folder(HWND edit, const char *title)
+    {
+        BROWSEINFOA bi;
+        LPITEMIDLIST id;
+        char path[MAX_PATH];
+        ComRef<IMalloc> m;
+        memset(&bi, 0, sizeof bi);
+        bi.hwndOwner = wnd_; bi.lpszTitle = title; bi.ulFlags = BIF_RETURNONLYFSDIRS;
+        id = SHBrowseForFolderA(&bi);
+        if (!id) return;
+        if (SHGetPathFromIDListA(id, path)) SetWindowTextA(edit, path);
+        if (SHGetMalloc(m.out()) == S_OK) m->lpVtbl->Free(m.get(), id);
+    }
+
+    void browse_exe()
+    {
+        OPENFILENAMEA o;
+        char path[MAX_PATH] = "nbawin.exe";
+        memset(&o, 0, sizeof o);
+        o.lStructSize = sizeof o; o.hwndOwner = wnd_;
+        o.lpstrFilter = "nbawin.exe\0nbawin.exe\0Programs (*.exe)\0*.exe\0";
+        o.lpstrFile = path; o.nMaxFile = sizeof path;
+        o.lpstrTitle = "Choose the NBA Live Series Center Windows 10 Fix nbawin.exe";
+        o.Flags = OFN_FILEMUSTEXIST | OFN_HIDEREADONLY;
+        if (GetOpenFileNameA(&o)) SetWindowTextA(exe_, path);
+    }
+
+    void set_busy(bool busy)
+    {
+        busy_ = busy;
+        EnableWindow(go_, !busy);
+        EnableWindow(src_, !busy); EnableWindow(dst_, !busy); EnableWindow(exe_, !busy);
+        SetWindowTextA(cancel_, busy ? "Cancel" : "Close");
+    }
+
+    void on_create()
+    {
+        int y = 12;
+        add("STATIC", "NBA Live 2001 disc (drive, mounted ISO or a copy of the disc):", 0, 12, y, 500, 16, 0); y += 18;
+        src_ = add("EDIT", job_.source, ES_AUTOHSCROLL, 12, y, 420, 22, ID_SRC);
+        add("BUTTON", "Browse...", BS_PUSHBUTTON, 440, y, 80, 22, ID_SRC_B); y += 34;
+        add("STATIC", "Install folder:", 0, 12, y, 500, 16, 0); y += 18;
+        dst_ = add("EDIT", job_.target, ES_AUTOHSCROLL, 12, y, 420, 22, ID_DST);
+        add("BUTTON", "Browse...", BS_PUSHBUTTON, 440, y, 80, 22, ID_DST_B); y += 34;
+        add("STATIC", "NBA Live Series Center Windows 10 Fix nbawin.exe:", 0, 12, y, 500, 16, 0); y += 18;
+        exe_ = add("EDIT", job_.exe, ES_AUTOHSCROLL, 12, y, 420, 22, ID_EXE);
+        add("BUTTON", "Browse...", BS_PUSHBUTTON, 440, y, 80, 22, ID_EXE_B); y += 34;
+        add("STATIC", "The full game is copied from the disc. Nothing is written to the registry.", 0, 12, y, 508, 16, 0); y += 24;
+        bar_ = add(PROGRESS_CLASSA, "", 0, 12, y, 508, 18, ID_BAR);
+        SendMessageA(bar_, PBM_SETRANGE, 0, MAKELPARAM(0, 1000)); y += 24;
+        status_ = add("STATIC", "", SS_LEFTNOWORDWRAP, 12, y, 508, 16, ID_STATUS); y += 26;
+        go_ = add("BUTTON", "Install", BS_DEFPUSHBUTTON, 340, y, 85, 26, ID_GO);
+        cancel_ = add("BUTTON", "Close", BS_PUSHBUTTON, 435, y, 85, 26, ID_CANCEL);
+    }
+
+    void on_install()
+    {
+        char t[MAX_PATH + 64];
+        GetWindowTextA(src_, job_.source, MAX_PATH);
+        GetWindowTextA(dst_, job_.target, MAX_PATH);
+        GetWindowTextA(exe_, job_.exe, MAX_PATH);
+        if (!job_.source[0] || !job_.target[0] || !job_.exe[0]) {
+            MessageBoxA(wnd_, "Fill in all three: the disc, the install folder and nbawin.exe.", kAppTitle, MB_ICONINFORMATION);
+            return;
+        }
+        path_join(t, sizeof t, job_.target, "nbawin.exe");
+        if (is_file(t) && MessageBoxA(wnd_, "The install folder already holds a game install. Copy the disc over it?\n\n"
+                                      "Saves and settings are not on the disc and are kept.", kAppTitle, MB_YESNO | MB_ICONQUESTION) != IDYES)
+            return;
+        job_.reset_cancel();
+        set_busy(true);
+        SendMessageA(bar_, PBM_SETPOS, 0, 0);
+        Handle thread(CreateThread(NULL, 0, worker, this, 0, NULL));   /* runs on; only our handle is closed */
+    }
+
+    LRESULT handle(UINT m, WPARAM wp, LPARAM lp)
+    {
+        switch (m) {
+        case WM_CREATE: on_create(); return 0;
+        case WM_COMMAND:
+            switch (LOWORD(wp)) {
+            case ID_SRC_B: browse_folder(src_, "Choose the NBA Live 2001 disc"); break;
+            case ID_DST_B: browse_folder(dst_, "Choose the install folder"); break;
+            case ID_EXE_B: browse_exe(); break;
+            case ID_GO: on_install(); break;
+            case ID_CANCEL:
+                if (busy_) { job_.cancel(); SetWindowTextA(status_, "Cancelling..."); }
+                else DestroyWindow(wnd_);
                 break;
             }
-            path_join(t, sizeof t, g_job.target, "nbawin.exe");
-            if (is_file(t) && MessageBoxA(w, "The install folder already holds a game install. Copy the disc over it?\n\n"
-                                          "Saves and settings are not on the disc and are kept.", APP_TITLE, MB_YESNO | MB_ICONQUESTION) != IDYES)
-                break;
-            g_cancel = 0;
-            set_busy(1);
-            SendMessageA(h_bar, PBM_SETPOS, 0, 0);
-            CloseHandle(CreateThread(NULL, 0, worker, NULL, 0, NULL));
-            break;
+            return 0;
+        case kMsgProgress: SendMessageA(bar_, PBM_SETPOS, wp, 0); return 0;
+        case kMsgStatus: SetWindowTextA(status_, (const char *)lp); free((void *)lp); return 0;
+        case kMsgFinished:
+            set_busy(false);
+            SetWindowTextA(status_, wp == 0 ? "Done." : "Not installed.");
+            if (wp == 0) SendMessageA(bar_, PBM_SETPOS, 1000, 0);
+            MessageBoxA(wnd_, job_.message(), kAppTitle, wp == 0 ? MB_ICONINFORMATION : MB_ICONERROR);
+            return 0;
+        case WM_CLOSE:
+            if (busy_) { job_.cancel(); return 0; }
+            DestroyWindow(wnd_);
+            return 0;
+        case WM_DESTROY: PostQuitMessage(0); return 0;
         }
-        case ID_CANCEL:
-            if (g_busy) { InterlockedExchange(&g_cancel, 1); SetWindowTextA(h_status, "Cancelling..."); }
-            else DestroyWindow(w);
-            break;
-        }
-        return 0;
-    case WM_APP + 1: SendMessageA(h_bar, PBM_SETPOS, wp, 0); return 0;
-    case WM_APP + 2: SetWindowTextA(h_status, (const char *)lp); free((void *)lp); return 0;
-    case WM_APP + 3:
-        set_busy(0);
-        SetWindowTextA(h_status, wp == 0 ? "Done." : "Not installed.");
-        if (wp == 0) SendMessageA(h_bar, PBM_SETPOS, 1000, 0);
-        MessageBoxA(w, g_msg, APP_TITLE, wp == 0 ? MB_ICONINFORMATION : MB_ICONERROR);
-        return 0;
-    case WM_CLOSE:
-        if (g_busy) { InterlockedExchange(&g_cancel, 1); return 0; }
-        DestroyWindow(w);
-        return 0;
-    case WM_DESTROY: PostQuitMessage(0); return 0;
+        return DefWindowProcA(wnd_, m, wp, lp);
     }
-    return DefWindowProcA(w, m, wp, lp);
-}
+
+    Installer &job_;
+    HWND wnd_, src_, dst_, exe_, go_, cancel_, bar_, status_;
+    bool busy_;
+};
 
 /* ------------------------------------------------------------------------- */
 /* Start                                                                     */
 /* ------------------------------------------------------------------------- */
 
-/* next whitespace-separated argument, Windows rules: quotes anywhere group spaces and are removed
-   ("/target=C:\A B", /target="C:\A B" and "/target=C:\A B" all give /target=C:\A B) */
-static const char *next_arg(const char *p, char *out, size_t cap)
-{
-    size_t n = 0;
-    int q = 0;
-    while (*p == ' ' || *p == '\t') p++;
-    while (*p && (q || (*p != ' ' && *p != '\t'))) {
-        if (*p == '"') q = !q;
-        else if (n < cap - 1) out[n++] = *p;
-        p++;
-    }
-    out[n] = 0;
-    return p;
-}
+/* The command line: /name=value arguments. */
+class Arguments {
+public:
+    Arguments() : quiet(false) {}
+    bool quiet;
 
-/* /name=value arguments */
-static void parse_args(const char *cmd)
-{
-    char arg[MAX_PATH + 32];
-    const char *p = next_arg(cmd, arg, sizeof arg);   /* our own exe path */
-    while (*p) {
-        const char *v;
-        size_t k;
-        p = next_arg(p, arg, sizeof arg);
-        if (arg[0] != '/' && arg[0] != '-') continue;
-        v = strchr(arg, '=');
-        k = v ? (size_t)(v - arg) : strlen(arg);
-        arg[k] = 0;
-        v = v ? v + 1 : "";
-        if (!lstrcmpiA(arg + 1, "source")) _snprintf(g_job.source, MAX_PATH, "%s", v);
-        else if (!lstrcmpiA(arg + 1, "target")) _snprintf(g_job.target, MAX_PATH, "%s", v);
-        else if (!lstrcmpiA(arg + 1, "exe")) _snprintf(g_job.exe, MAX_PATH, "%s", v);
-        else if (!lstrcmpiA(arg + 1, "quiet")) g_quiet = 1;
-        else if (!lstrcmpiA(arg + 1, "overwrite")) g_job.overwrite = 1;
+    void parse(const char *cmd, Installer &job)
+    {
+        char arg[MAX_PATH + 32];
+        const char *p = next(cmd, arg, sizeof arg);   /* our own exe path */
+        while (*p) {
+            const char *v;
+            size_t k;
+            p = next(p, arg, sizeof arg);
+            if (arg[0] != '/' && arg[0] != '-') continue;
+            v = strchr(arg, '=');
+            k = v ? (size_t)(v - arg) : strlen(arg);
+            arg[k] = 0;
+            v = v ? v + 1 : "";
+            if (!lstrcmpiA(arg + 1, "source")) _snprintf(job.source, MAX_PATH, "%s", v);
+            else if (!lstrcmpiA(arg + 1, "target")) _snprintf(job.target, MAX_PATH, "%s", v);
+            else if (!lstrcmpiA(arg + 1, "exe")) _snprintf(job.exe, MAX_PATH, "%s", v);
+            else if (!lstrcmpiA(arg + 1, "quiet")) quiet = true;
+            else if (!lstrcmpiA(arg + 1, "overwrite")) job.overwrite = 1;
+        }
     }
-}
 
-int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmdline, int show)
+private:
+    /* next whitespace-separated argument, Windows rules: quotes anywhere group spaces and are removed
+       ("/target=C:\A B", /target="C:\A B" and "/target=C:\A B" all give /target=C:\A B) */
+    static const char *next(const char *p, char *out, size_t cap)
+    {
+        size_t n = 0;
+        bool q = false;
+        while (*p == ' ' || *p == '\t') p++;
+        while (*p && (q || (*p != ' ' && *p != '\t'))) {
+            if (*p == '"') q = !q;
+            else if (n < cap - 1) out[n++] = *p;
+            p++;
+        }
+        out[n] = 0;
+        return p;
+    }
+};
+
+static int main_entry(HINSTANCE inst, int show)
 {
-    WNDCLASSA wc;
-    MSG msg;
-    RECT r = { 0, 0, 532, 330 };
+    Installer &job = g_setup;
+    Arguments args;
     char self[MAX_PATH], *slash;
-    (void)prev; (void)cmdline;
 
-    parse_args(GetCommandLineA());
+    args.parse(GetCommandLineA(), job);
 
-    if (g_quiet) {
-        int rc;
+    if (args.quiet) {
+        Result rc;
         char t[MAX_PATH + 16];
-        if (!g_job.source[0] || !g_job.target[0] || !g_job.exe[0]) return 1;
-        path_join(t, sizeof t, g_job.target, "nbawin.exe");
-        if (is_file(t) && !g_job.overwrite) return 4;
-        rc = run_install();
-        lg("result %d: %s", rc, g_msg);
-        if (g_log) fclose(g_log);
+        if (!job.source[0] || !job.target[0] || !job.exe[0]) return kBadArguments;
+        path_join(t, sizeof t, job.target, "nbawin.exe");
+        if (is_file(t) && !job.overwrite) return kTargetProblem;
+        rc = job.run();
+        job.log().line("result %d: %s", rc, job.message());
+        job.log().close();
         return rc;
     }
 
     /* defaults: the first drive holding the disc, C:\Games\NBA Live 2001, nbawin.exe next to us */
-    if (!g_job.source[0]) find_disc_drive(g_job.source, MAX_PATH);
-    if (!g_job.target[0]) _snprintf(g_job.target, MAX_PATH, "C:\\Games\\NBA Live 2001");
-    if (!g_job.exe[0] && GetModuleFileNameA(NULL, self, sizeof self) && (slash = strrchr(self, '\\')) != NULL) {
+    if (!job.source[0]) job.find_disc_drive(job.source, MAX_PATH);
+    if (!job.target[0]) _snprintf(job.target, MAX_PATH, "C:\\Games\\NBA Live 2001");
+    if (!job.exe[0] && GetModuleFileNameA(NULL, self, sizeof self) && (slash = strrchr(self, '\\')) != NULL) {
         DWORD size; char hex[65];
         strcpy(slash + 1, "nbawin.exe");
-        if (exe_identify(self, &size, hex) == EXE_NLSC) _snprintf(g_job.exe, MAX_PATH, "%s", self);
+        if (exe::identify(self, &size, hex) == exe::Nlsc) _snprintf(job.exe, MAX_PATH, "%s", self);
     }
 
-    InitCommonControls();
-    memset(&wc, 0, sizeof wc);
-    wc.lpfnWndProc = wndproc; wc.hInstance = inst; wc.lpszClassName = "NBA2001Setup";
-    wc.hCursor = LoadCursorA(NULL, (LPCSTR)IDC_ARROW); wc.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);
-    wc.hIcon = LoadIconA(NULL, (LPCSTR)IDI_APPLICATION);
-    RegisterClassA(&wc);
-    AdjustWindowRect(&r, WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX, FALSE);
-    g_wnd = CreateWindowExA(0, wc.lpszClassName, APP_TITLE, WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
-                            CW_USEDEFAULT, CW_USEDEFAULT, r.right - r.left, r.bottom - r.top, NULL, NULL, inst, NULL);
-    ShowWindow(g_wnd, show);
-    while (GetMessageA(&msg, NULL, 0, 0) > 0) {
-        if (IsDialogMessageA(g_wnd, &msg)) continue;
-        TranslateMessage(&msg);
-        DispatchMessageA(&msg);
-    }
+    static SetupWindow window(job);
+    window.create(inst, show);
+    window.message_loop();
     return 0;
 }
 
-NBA2001_C_END
+}  /* namespace setup */
+}  /* namespace nba2001 */
+
+/* Called by the C runtime; <windows.h> declares it with C linkage. */
+int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmdline, int show)
+{
+    (void)prev; (void)cmdline;
+    return nba2001::setup::main_entry(inst, show);
+}

@@ -70,6 +70,7 @@ game() {   # $1 Main or Debug
     res ddraw.dll "NBA Live 2001 fix: DirectX 7 on Direct3D 11" 2 $V
     $CC $CF -shared -o $O/ddraw.dll ddraw/ddraw.cpp ddraw/ddraw.def $B/ddraw.dll.res -Wl,--enable-stdcall-fixup -ldxguid -luuid
     cp common/nba2001fix.ini.default $O/
+    cp third_party/SDL3.dll third_party/SDL3-LICENSE.txt $O/   # SDL3 (32-bit, 3.2.x) ships with its zlib licence
     if [ $V = Debug ]; then
         python3 tools/gen_thrash_thunks.py thrash_log
         python3 tools/gen_ddraw_thunks.py ddraw_log
@@ -80,12 +81,13 @@ game() {   # $1 Main or Debug
     fi
     for f in $(cd $O && find . -type f | sed 's|^\./||'); do
         case "$f" in
-            NBALive2001.exe|nba2001core.dll|ddraw.dll|nba2001fix.ini.default) ;;
+            NBALive2001.exe|nba2001core.dll|ddraw.dll|nba2001fix.ini.default|SDL3.dll|SDL3-LICENSE.txt) ;;
             thrashlog.dll|ddrawlog.dll) [ $V = Debug ] || { echo "build: the loggers are Debug only"; exit 1; } ;;
             *) echo "build: refusing to package $f (not a release file)"; exit 1 ;;
         esac
     done
     for f in $O/*.exe $O/*.dll; do
+        [ $(basename $f) = SDL3.dll ] && continue
         if i686-w64-mingw32-objdump -p $f | grep -qiE "DLL Name: (libstdc|libgcc|libwinpthread)"; then echo "build: $f needs a mingw runtime DLL"; exit 1; fi
     done
     echo "$V $VERSION ($STAMP): $(cd $O && find . -type f | sed 's|^\./||' | sort | tr '\n' ' ')"

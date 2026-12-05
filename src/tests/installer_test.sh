@@ -31,7 +31,7 @@ python3 "$HERE/mockdisc.py" "$W/disc late" "$LATE" --drop nbawin.exe,logs --add 
 # the game files a disc should install: everything but the disc-only items and the later pressing's extras
 expect() {   # $1 disc folder
     (cd "$1" && find . -type f | sed 's|^\./||' | grep -viE \
-        '^(setup|directx|support|ndat|edocs)/|^(nbawin\.exe|autorun\.exe|autorun\.inf|nba_uninst\.exe|nbawin\.ico|secdrv\.sys|drvmgt\.dll|automenu\.(exe|apm|ico)|[0-9]{8}\.(tmp|016|256))$' \
+        '^(setup|directx|support|autorun|ndat|edocs)/|^(nbawin\.exe|autorun\.exe|autorun\.inf|nba_uninst\.exe|nbawin\.ico|secdrv\.sys|drvmgt\.dll|automenu\.(exe|apm|ico)|[0-9]{8}\.(tmp|016|256))$' \
         | sort)
 }
 installed() { (cd "$1" && find . -type f | sed 's|^\./||' | grep -vE '^(nbawin\.exe|logs/install\.log)$' | sort); }
@@ -47,7 +47,7 @@ for P in early late; do
     sizes=0
     while read -r f; do [ "$(stat -c %s "$W/disc $P/$f")" = "$(stat -c %s "$T/$f")" ] || sizes=1; done < "$W/$P.got"
     check "$P pressing: every file's size matches the disc" "$sizes" 0
-    for x in automenu.exe automenu.apm automenu.ico ndat eDocs setup DirectX Support AutoRun.exe secdrv.sys; do
+    for x in automenu.exe automenu.apm automenu.ico ndat eDocs setup DirectX Support autorun AutoRun.exe secdrv.sys; do
         [ -e "$T/$x" ] && bad "$P pressing: $x was installed"
     done
     miss=0

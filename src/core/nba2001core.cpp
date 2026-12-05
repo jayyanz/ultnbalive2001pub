@@ -9,7 +9,7 @@
  *  - Virtual registry: HKLM\SOFTWARE\EA Sports\NBA Live 2001 (any case, with or without
  *    WOW6432Node) is answered in memory, for the exe and for 3DSetup.dll: Installed From and
  *    Install Dir are the game folder, plus the 3DSetup values. That passes the game's own CD check
- *    without a patch (docs/investigations.md 2.2). Writes to the virtual key are kept for the
+ *    without a patch. Writes to the virtual key are kept for the
  *    session; writes, creates and deletes anywhere else in the registry are not carried out.
  *  - THRASH driver: the exe asks for "dx7z.dll" by name. Debug build, ThrashLog=1: it gets
  *    thrashlog.dll (thrash_log), which loads the real dx7z.dll.
@@ -23,7 +23,13 @@
  * Settings in nba2001fix.ini, section [core]: DittyFix=1/0, CrashReport=1/0, TestCrash=seconds (Debug), Log=0/1 (logs\<session>\core.log, default on in the
  * Debug build), ThrashLog=0/1, LogFileOpens=0/1, RegistryWrites=0/1 (let real registry writes through).
  *
- * Restricted C++ (README "C++ rules").
+ * Restricted C++ (README "C++ rules"), style level 1 (Release 3): namespace nba2001::core; classes
+ * Stopwatch, LineLog, IniSection and ImportTable (common/nba2001_runtime.h) and VirtualValues, all in
+ * unnamed namespaces so that none of their functions can turn up in the export table. The replacements for the game's imports and the
+ * functions the game is patched to call have to be plain functions with the game's calling
+ * conventions, so they stay functions. extern "C" only where a name is used from the assembly
+ * (tw0 to tw13, tw_enter, tw_leave, tw_ret, fix_di_info, di_info) and at DllMain. This DLL has no
+ * .def file: the linker exports every global name, which is those 19 (kept as they were in 0.1.0).
  */
 #include "nba2001_cxx.h"
 #include <windows.h>
@@ -33,52 +39,67 @@
 #include <string.h>
 #include <stdlib.h>
 #include <ctype.h>
+#include <mmsystem.h>
+#include <dsound.h>
+#define DIRECTINPUT_VERSION 0x0500
+#include <dinput.h>
 #include "nba2001_build.h"
-
-NBA2001_C_BEGIN
+#include "nba2001_types.h"
+#include "nba2001_runtime.h"
 #include "nba2001_sha256.h"
 #include "nba2001_exe.h"
 
+namespace nba2001 {
+namespace core {
+
 /* ------------------------------------------------------------------------- */
-/* log, settings                                                             */
+/* time, log, settings                                                       */
 /* ------------------------------------------------------------------------- */
-static HANDLE g_log = INVALID_HANDLE_VALUE;
-static CRITICAL_SECTION g_cs;
-static LARGE_INTEGER g_qpf, g_qpc0;
+namespace {
+
+Stopwatch g_time;
+LineLog g_log;                 /* logs\<session>\core.log */
+IniSection g_settings;         /* nba2001fix.ini, section [core] */
+IniSection g_sound_ini;        /* section [sound] */
+IniSection g_pads_ini;         /* section [pads] */
+static bool g_reference_exe;   /* the exe is the NLSC one: its addresses may be used */
+
+/* The values of the virtual registry key, by name (any case). */
+class VirtualValues {
+public:
+    struct Value { char name[40]; DWORD type; char sz[MAX_PATH]; DWORD dw; };
+
+    void init() { cs_.init(); }
+    CriticalSection &cs() { return cs_; }       /* held by the caller around find() and set() once the game runs */
+
+    void set(const char *name, DWORD type, const char *sz, DWORD dw)
+    {
+        int i;
+        for (i = 0; i < count_; i++) if (!_stricmp(values_[i].name, name)) break;
+        if (i == count_) { if (count_ >= kMax) return; count_++; }
+        _snprintf(values_[i].name, sizeof values_[i].name, "%s", name);
+        values_[i].type = type;
+        _snprintf(values_[i].sz, sizeof values_[i].sz, "%s", sz ? sz : "");
+        values_[i].dw = dw;
+    }
+    const Value *find(const char *name) const
+    {
+        int i;
+        for (i = 0; i < count_; i++) if (name && !_stricmp(values_[i].name, name)) return &values_[i];
+        return NULL;
+    }
+
+private:
+    enum { kMax = 40 };
+    Value values_[kMax];
+    int count_;
+    CriticalSection cs_;
+};
+VirtualValues g_values;
+
+}  /* unnamed namespace */
+
 static char g_exe_dir[MAX_PATH];      /* with trailing backslash */
-static char g_ini[MAX_PATH];
-
-static double now_ms(void)
-{
-    LARGE_INTEGER t;
-    QueryPerformanceCounter(&t);
-    return (double)(t.QuadPart - g_qpc0.QuadPart) * 1000.0 / (double)g_qpf.QuadPart;
-}
-
-static void logf_(const char *fmt, ...)
-{
-    char buf[2400];
-    int n;
-    va_list ap;
-    DWORD w;
-    if (g_log == INVALID_HANDLE_VALUE) return;
-    n = _snprintf(buf, 32, "[%9.1f ms] ", now_ms());
-    va_start(ap, fmt);
-    n += _vsnprintf(buf + n, sizeof buf - n - 3, fmt, ap);
-    va_end(ap);
-    if (n < 0 || n > (int)sizeof buf - 3) n = (int)sizeof buf - 3;
-    buf[n++] = '\r';
-    buf[n++] = '\n';
-    EnterCriticalSection(&g_cs);
-    WriteFile(g_log, buf, (DWORD)n, &w, NULL);
-    LeaveCriticalSection(&g_cs);
-}
-#define LOG logf_
-
-static int ini_int(const char *key, int def)
-{
-    return (int)GetPrivateProfileIntA("core", key, def, g_ini);
-}
 
 /* "EXE!0x00401234" for the game exe, "name.dll+0x1234" for other modules */
 static void addr_name(uint32_t a, char *out, int cap)
@@ -99,40 +120,6 @@ static void addr_name(uint32_t a, char *out, int cap)
 #define CALLER(buf) addr_name((uint32_t)(uintptr_t)__builtin_return_address(0), buf, sizeof buf)
 
 /* ------------------------------------------------------------------------- */
-/* import table hooking                                                      */
-/* ------------------------------------------------------------------------- */
-static void *iat_hook(HMODULE mod, const char *dll, const char *fn, void *repl)
-{
-    BYTE *base = (BYTE *)mod;
-    IMAGE_DOS_HEADER *dos = (IMAGE_DOS_HEADER *)base;
-    IMAGE_NT_HEADERS *nt = (IMAGE_NT_HEADERS *)(base + dos->e_lfanew);
-    IMAGE_DATA_DIRECTORY *dd = &nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
-    IMAGE_IMPORT_DESCRIPTOR *imp;
-    if (!dd->VirtualAddress) return NULL;
-    for (imp = (IMAGE_IMPORT_DESCRIPTOR *)(base + dd->VirtualAddress); imp->Name; imp++) {
-        IMAGE_THUNK_DATA *names, *addrs;
-        if (_stricmp((char *)(base + imp->Name), dll)) continue;
-        names = (IMAGE_THUNK_DATA *)(base + (imp->OriginalFirstThunk ? imp->OriginalFirstThunk : imp->FirstThunk));
-        addrs = (IMAGE_THUNK_DATA *)(base + imp->FirstThunk);
-        for (; names->u1.AddressOfData; names++, addrs++) {
-            IMAGE_IMPORT_BY_NAME *ibn;
-            DWORD old;
-            void *orig;
-            if (IMAGE_SNAP_BY_ORDINAL(names->u1.Ordinal)) continue;
-            ibn = (IMAGE_IMPORT_BY_NAME *)(base + names->u1.AddressOfData);
-            if (strcmp((char *)ibn->Name, fn)) continue;
-            orig = (void *)(uintptr_t)addrs->u1.Function;
-            if (orig == repl) return orig;   /* already ours */
-            if (!VirtualProtect(&addrs->u1.Function, 4, PAGE_EXECUTE_READWRITE, &old)) return NULL;
-            addrs->u1.Function = (DWORD)(uintptr_t)repl;
-            VirtualProtect(&addrs->u1.Function, 4, old, &old);
-            return orig;
-        }
-    }
-    return NULL;
-}
-
-/* ------------------------------------------------------------------------- */
 /* registry: a virtual HKLM\SOFTWARE\EA Sports\NBA Live 2001                 */
 /* ------------------------------------------------------------------------- */
 typedef LONG (WINAPI *RegOpenKeyExA_fn)(HKEY, LPCSTR, DWORD, REGSAM, PHKEY);
@@ -144,28 +131,11 @@ static RegQueryValueExA_fn o_RegQueryValueExA;
 static RegSetValueExA_fn o_RegSetValueExA;
 static RegKey_fn o_RegFlushKey, o_RegCloseKey;
 
-#define VKEY_BASE 0x7A010000u          /* virtual key handles: VKEY_BASE + n (never real handles) */
-#define VKEY_MAX 16
-static volatile LONG g_vkey_open[VKEY_MAX];
+constexpr uint32_t kVKeyBase = 0x7A010000u;      /* virtual key handles: kVKeyBase + n (never real handles) */
+constexpr int kVKeyMax = 16;
+static volatile LONG g_vkey_open[kVKeyMax];
 
-typedef struct { char name[40]; DWORD type; char sz[MAX_PATH]; DWORD dw; } vval;
-#define VVAL_MAX 40
-static vval g_vvals[VVAL_MAX];
-static int g_nvvals;
-static CRITICAL_SECTION g_reg_cs;
-
-static void vval_set(const char *name, DWORD type, const char *sz, DWORD dw)
-{
-    int i;
-    for (i = 0; i < g_nvvals; i++) if (!_stricmp(g_vvals[i].name, name)) break;
-    if (i == g_nvvals) { if (g_nvvals >= VVAL_MAX) return; g_nvvals++; }
-    _snprintf(g_vvals[i].name, sizeof g_vvals[i].name, "%s", name);
-    g_vvals[i].type = type;
-    _snprintf(g_vvals[i].sz, sizeof g_vvals[i].sz, "%s", sz ? sz : "");
-    g_vvals[i].dw = dw;
-}
-
-/* The values the original setup and 3DSetup wrote (docs/investigations.md 2.2), for a portable install:
+/* The values the original setup and 3DSetup wrote, for a portable install:
    "Installed From" is the game folder, so the game's CD check finds nbawin.exe there and any missing
    folder resolves to the game folder. */
 static void registry_values(void)
@@ -174,26 +144,26 @@ static void registry_values(void)
     strcpy(root, g_exe_dir);
     if (strlen(root) > 3) root[strlen(root) - 1] = 0;   /* no trailing backslash, as an installer writes it */
     if (g_exe_dir[1] == ':') _snprintf(drive, sizeof drive, "%c:", g_exe_dir[0]);
-    InitializeCriticalSection(&g_reg_cs);
-    vval_set("DisplayName", REG_SZ, "NBA Live 2001", 0);
-    vval_set("Language", REG_SZ, "English", 0);
-    vval_set("Install Dir", REG_SZ, root, 0);
-    vval_set("Installed From", REG_SZ, g_exe_dir, 0);    /* with the trailing backslash */
-    vval_set("CD Drive", REG_SZ, drive, 0);
-    vval_set("Thrash Driver", REG_SZ, "dx", 0);
-    vval_set("Group", REG_SZ, "D3D", 0);
-    vval_set("Thrash Resolution", REG_SZ, "640x480", 0);
-    vval_set("3D Card", REG_SZ, "Direct3D HAL", 0);
-    vval_set("3D Device Description", REG_SZ, "display", 0);
-    vval_set("D3D Device", REG_SZ, "0", 0);
-    vval_set("Triple Buffer", REG_SZ, "1", 0);
-    vval_set("Hardware Acceleration", REG_SZ, "1", 0);
+    g_values.init();
+    g_values.set("DisplayName", REG_SZ, "NBA Live 2001", 0);
+    g_values.set("Language", REG_SZ, "English", 0);
+    g_values.set("Install Dir", REG_SZ, root, 0);
+    g_values.set("Installed From", REG_SZ, g_exe_dir, 0);    /* with the trailing backslash */
+    g_values.set("CD Drive", REG_SZ, drive, 0);
+    g_values.set("Thrash Driver", REG_SZ, "dx", 0);
+    g_values.set("Group", REG_SZ, "D3D", 0);
+    g_values.set("Thrash Resolution", REG_SZ, "640x480", 0);
+    g_values.set("3D Card", REG_SZ, "Direct3D HAL", 0);
+    g_values.set("3D Device Description", REG_SZ, "display", 0);
+    g_values.set("D3D Device", REG_SZ, "0", 0);
+    g_values.set("Triple Buffer", REG_SZ, "1", 0);
+    g_values.set("Hardware Acceleration", REG_SZ, "1", 0);
 }
 
 static int is_vkey(HKEY k)
 {
     uint32_t v = (uint32_t)(uintptr_t)k;
-    return v >= VKEY_BASE && v < VKEY_BASE + VKEY_MAX && g_vkey_open[v - VKEY_BASE];
+    return v >= kVKeyBase && v < kVKeyBase + kVKeyMax && g_vkey_open[v - kVKeyBase];
 }
 
 /* "SOFTWARE\EA Sports\NBA Live 2001", any case, with or without WOW6432Node, under HKLM */
@@ -227,16 +197,16 @@ static LONG WINAPI h_RegOpenKeyExA(HKEY root, LPCSTR sub, DWORD opt, REGSAM sam,
     CALLER(at);
     if (is_our_key(root, sub)) {
         int i;
-        for (i = 0; i < VKEY_MAX; i++)
+        for (i = 0; i < kVKeyMax; i++)
             if (!InterlockedCompareExchange(&g_vkey_open[i], 1, 0)) break;
-        if (i == VKEY_MAX) { LOG("registry: too many open virtual keys"); return ERROR_TOO_MANY_OPEN_FILES; }
-        if (out) *out = (HKEY)(uintptr_t)(VKEY_BASE + i);
-        LOG("registry: open %s\\%s (access 0x%lx) from %s: virtual key", root_name(root), sub, (unsigned long)sam, at);
+        if (i == kVKeyMax) { g_log.line("registry: too many open virtual keys"); return ERROR_TOO_MANY_OPEN_FILES; }
+        if (out) *out = (HKEY)(uintptr_t)(kVKeyBase + i);
+        g_log.line("registry: open %s\\%s (access 0x%lx) from %s: virtual key", root_name(root), sub, (unsigned long)sam, at);
         return ERROR_SUCCESS;
     }
     {
         LONG r = o_RegOpenKeyExA(root, sub, opt, sam, out);
-        LOG("registry: open %s\\%s (access 0x%lx) from %s: real key, result %ld", root_name(root), sub ? sub : "",
+        g_log.line("registry: open %s\\%s (access 0x%lx) from %s: real key, result %ld", root_name(root), sub ? sub : "",
             (unsigned long)sam, at, r);
         return r;
     }
@@ -248,13 +218,11 @@ static LONG WINAPI h_RegQueryValueExA(HKEY k, LPCSTR name, LPDWORD res, LPDWORD 
     (void)res;
     CALLER(at);
     if (is_vkey(k)) {
-        int i;
         LONG r = ERROR_FILE_NOT_FOUND;
         char shown[MAX_PATH + 16] = "not found";
-        EnterCriticalSection(&g_reg_cs);
-        for (i = 0; i < g_nvvals; i++) if (name && !_stricmp(g_vvals[i].name, name)) break;
-        if (i < g_nvvals) {
-            const vval *v = &g_vvals[i];
+        Lock lock(g_values.cs());
+        const VirtualValues::Value *v = g_values.find(name);
+        if (v) {
             DWORD need = v->type == REG_DWORD ? 4 : (DWORD)strlen(v->sz) + 1;
             if (type) *type = v->type;
             if (!data) r = ERROR_SUCCESS;
@@ -267,13 +235,12 @@ static LONG WINAPI h_RegQueryValueExA(HKEY k, LPCSTR name, LPDWORD res, LPDWORD 
             if (v->type == REG_DWORD) _snprintf(shown, sizeof shown, "%lu", (unsigned long)v->dw);
             else _snprintf(shown, sizeof shown, "\"%s\"", v->sz);
         }
-        LeaveCriticalSection(&g_reg_cs);
-        LOG("registry: read \"%s\" from %s: %s (result %ld)", name ? name : "(default)", at, shown, r);
+        g_log.line("registry: read \"%s\" from %s: %s (result %ld)", name ? name : "(default)", at, shown, r);
         return r;
     }
     {
         LONG r = o_RegQueryValueExA(k, name, res, type, data, cb);
-        LOG("registry: read \"%s\" from a real key, from %s: result %ld", name ? name : "(default)", at, r);
+        g_log.line("registry: read \"%s\" from a real key, from %s: result %ld", name ? name : "(default)", at, r);
         return r;
     }
 }
@@ -284,24 +251,25 @@ static LONG WINAPI h_RegSetValueExA(HKEY k, LPCSTR name, DWORD res, DWORD type, 
     (void)res;
     CALLER(at);
     if (is_vkey(k)) {
-        EnterCriticalSection(&g_reg_cs);
-        if (type == REG_DWORD && data && cb >= 4) vval_set(name ? name : "", REG_DWORD, NULL, *(const DWORD *)data);
-        else if ((type == REG_SZ || type == REG_EXPAND_SZ) && data) {
-            char sz[MAX_PATH];
-            _snprintf(sz, sizeof sz, "%.*s", (int)(cb < sizeof sz ? cb : sizeof sz - 1), (const char *)data);
-            vval_set(name ? name : "", REG_SZ, sz, 0);
+        {
+            Lock lock(g_values.cs());
+            if (type == REG_DWORD && data && cb >= 4) g_values.set(name ? name : "", REG_DWORD, NULL, *(const DWORD *)data);
+            else if ((type == REG_SZ || type == REG_EXPAND_SZ) && data) {
+                char sz[MAX_PATH];
+                _snprintf(sz, sizeof sz, "%.*s", (int)(cb < sizeof sz ? cb : sizeof sz - 1), (const char *)data);
+                g_values.set(name ? name : "", REG_SZ, sz, 0);
+            }
         }
-        LeaveCriticalSection(&g_reg_cs);
-        LOG("registry: write \"%s\" (type %lu, %lu bytes) from %s: kept in the virtual key for this session",
+        g_log.line("registry: write \"%s\" (type %lu, %lu bytes) from %s: kept in the virtual key for this session",
             name ? name : "(default)", (unsigned long)type, (unsigned long)cb, at);
         return ERROR_SUCCESS;
     }
-    if (ini_int("RegistryWrites", 0)) {
+    if (g_settings.get_int("RegistryWrites", 0)) {
         LONG r = o_RegSetValueExA(k, name, res, type, data, cb);
-        LOG("registry: write \"%s\" to a real key from %s: written (RegistryWrites=1), result %ld", name ? name : "(default)", at, r);
+        g_log.line("registry: write \"%s\" to a real key from %s: written (RegistryWrites=1), result %ld", name ? name : "(default)", at, r);
         return r;
     }
-    LOG("registry: write \"%s\" (type %lu) to a real key from %s: not written (the registry is left as it was)",
+    g_log.line("registry: write \"%s\" (type %lu) to a real key from %s: not written (the registry is left as it was)",
         name ? name : "(default)", (unsigned long)type, at);
     return ERROR_SUCCESS;
 }
@@ -315,7 +283,7 @@ static LONG WINAPI h_RegFlushKey(HKEY k)
 static LONG WINAPI h_RegCloseKey(HKEY k)
 {
     uint32_t v = (uint32_t)(uintptr_t)k;
-    if (is_vkey(k)) { InterlockedExchange(&g_vkey_open[v - VKEY_BASE], 0); return ERROR_SUCCESS; }
+    if (is_vkey(k)) { InterlockedExchange(&g_vkey_open[v - kVKeyBase], 0); return ERROR_SUCCESS; }
     return o_RegCloseKey(k);
 }
 
@@ -333,7 +301,7 @@ static LONG WINAPI h_RegCreateKeyExA(HKEY root, LPCSTR sub, DWORD res, LPSTR cls
         return h_RegOpenKeyExA(root, sub, 0, sam, out);
     }
     r = o_RegOpenKeyExA(root, sub, 0, KEY_READ, out);
-    LOG("registry: create %s\\%s: not created (the registry is left as it was); opened for reading, result %ld",
+    g_log.line("registry: create %s\\%s: not created (the registry is left as it was); opened for reading, result %ld",
         root_name(root), sub ? sub : "", r);
     if (r == ERROR_SUCCESS && disp) *disp = REG_OPENED_EXISTING_KEY;
     return r;
@@ -341,28 +309,28 @@ static LONG WINAPI h_RegCreateKeyExA(HKEY root, LPCSTR sub, DWORD res, LPSTR cls
 
 static LONG WINAPI h_RegDeleteValueA(HKEY k, LPCSTR name)
 {
-    LOG("registry: delete value \"%s\" on %s key: not carried out", name ? name : "", is_vkey(k) ? "the virtual" : "a real");
+    g_log.line("registry: delete value \"%s\" on %s key: not carried out", name ? name : "", is_vkey(k) ? "the virtual" : "a real");
     return ERROR_SUCCESS;
 }
 
 static LONG WINAPI h_RegDeleteKeyA(HKEY k, LPCSTR sub)
 {
     (void)k;
-    LOG("registry: delete key \"%s\": not carried out", sub ? sub : "");
+    g_log.line("registry: delete key \"%s\": not carried out", sub ? sub : "");
     return ERROR_SUCCESS;
 }
 
 static void registry_hook(HMODULE mod, const char *who)
 {
-    void *a = iat_hook(mod, "ADVAPI32.dll", "RegOpenKeyExA", (void *)h_RegOpenKeyExA);
-    void *b = iat_hook(mod, "ADVAPI32.dll", "RegQueryValueExA", (void *)h_RegQueryValueExA);
-    void *c = iat_hook(mod, "ADVAPI32.dll", "RegSetValueExA", (void *)h_RegSetValueExA);
-    void *d = iat_hook(mod, "ADVAPI32.dll", "RegCloseKey", (void *)h_RegCloseKey);
-    iat_hook(mod, "ADVAPI32.dll", "RegFlushKey", (void *)h_RegFlushKey);
-    iat_hook(mod, "ADVAPI32.dll", "RegCreateKeyExA", (void *)h_RegCreateKeyExA);
-    iat_hook(mod, "ADVAPI32.dll", "RegDeleteValueA", (void *)h_RegDeleteValueA);
-    iat_hook(mod, "ADVAPI32.dll", "RegDeleteKeyA", (void *)h_RegDeleteKeyA);
-    LOG("registry: virtual HKLM\\SOFTWARE\\EA Sports\\NBA Live 2001 for %s: %s", who, a && b && c && d ? "on" : "INCOMPLETE");
+    void *a = ImportTable(mod).hook("ADVAPI32.dll", "RegOpenKeyExA", (void *)h_RegOpenKeyExA);
+    void *b = ImportTable(mod).hook("ADVAPI32.dll", "RegQueryValueExA", (void *)h_RegQueryValueExA);
+    void *c = ImportTable(mod).hook("ADVAPI32.dll", "RegSetValueExA", (void *)h_RegSetValueExA);
+    void *d = ImportTable(mod).hook("ADVAPI32.dll", "RegCloseKey", (void *)h_RegCloseKey);
+    ImportTable(mod).hook("ADVAPI32.dll", "RegFlushKey", (void *)h_RegFlushKey);
+    ImportTable(mod).hook("ADVAPI32.dll", "RegCreateKeyExA", (void *)h_RegCreateKeyExA);
+    ImportTable(mod).hook("ADVAPI32.dll", "RegDeleteValueA", (void *)h_RegDeleteValueA);
+    ImportTable(mod).hook("ADVAPI32.dll", "RegDeleteKeyA", (void *)h_RegDeleteKeyA);
+    g_log.line("registry: virtual HKLM\\SOFTWARE\\EA Sports\\NBA Live 2001 for %s: %s", who, a && b && c && d ? "on" : "INCOMPLETE");
 }
 
 static void registry_setup(HMODULE exe)
@@ -372,7 +340,7 @@ static void registry_setup(HMODULE exe)
     o_RegOpenKeyExA = RegOpenKeyExA; o_RegQueryValueExA = RegQueryValueExA; o_RegSetValueExA = RegSetValueExA;
     o_RegFlushKey = RegFlushKey; o_RegCloseKey = RegCloseKey;
     registry_hook(exe, "nbawin.exe");
-    if (setup) registry_hook(setup, "3DSetup.dll"); else LOG("registry: 3DSetup.dll is not loaded");
+    if (setup) registry_hook(setup, "3DSetup.dll"); else g_log.line("registry: 3DSetup.dll is not loaded");
 }
 
 /* ------------------------------------------------------------------------- */
@@ -400,11 +368,11 @@ static HMODULE WINAPI h_LoadLibraryA(LPCSTR name)
         char path[MAX_PATH];
         _snprintf(path, sizeof path, "%sthrashlog.dll", g_exe_dir);
         m = o_LoadLibraryA(path);
-        LOG("load %s from %s: answered with thrashlog.dll (ThrashLog=1), %s", name, at, m ? "loaded" : "FAILED, loading the real driver");
+        g_log.line("load %s from %s: answered with thrashlog.dll (ThrashLog=1), %s", name, at, m ? "loaded" : "FAILED, loading the real driver");
         if (m) return m;
     }
     m = o_LoadLibraryA(name);
-    LOG("load %s from %s: %s", name ? name : "(null)", at, m ? "loaded" : "failed");
+    g_log.line("load %s from %s: %s", name ? name : "(null)", at, m ? "loaded" : "failed");
     return m;
 }
 
@@ -415,7 +383,7 @@ static HANDLE WINAPI h_CreateFileA(LPCSTR name, DWORD access, DWORD share, LPSEC
         char full[MAX_PATH];
         int outside = 0;
         if (GetFullPathNameA(name, sizeof full, full, NULL)) outside = _strnicmp(full, g_exe_dir, strlen(g_exe_dir)) != 0;
-        LOG("open %s%s%s%s", name, (access & GENERIC_WRITE) ? " (write)" : "", h == INVALID_HANDLE_VALUE ? " FAILED" : "",
+        g_log.line("open %s%s%s%s", name, (access & GENERIC_WRITE) ? " (write)" : "", h == INVALID_HANDLE_VALUE ? " FAILED" : "",
             outside ? "  OUTSIDE THE GAME FOLDER" : "");
     }
     return h;
@@ -430,12 +398,12 @@ static int patch_call(uint32_t addr, const BYTE *expect, void *target, const cha
 {
     DWORD old;
     int32_t rel = (int32_t)((uint32_t)(uintptr_t)target - (addr + 5));
-    if (memcmp((void *)(uintptr_t)addr, expect, 5)) { LOG("fix: %s: the code at 0x%08lx is not what was expected, left alone", what, (unsigned long)addr); return 0; }
-    if (!VirtualProtect((void *)(uintptr_t)addr, 5, PAGE_EXECUTE_READWRITE, &old)) { LOG("fix: %s: could not write at 0x%08lx", what, (unsigned long)addr); return 0; }
+    if (memcmp((void *)(uintptr_t)addr, expect, 5)) { g_log.line("fix: %s: the code at 0x%08lx is not what was expected, left alone", what, (unsigned long)addr); return 0; }
+    if (!VirtualProtect((void *)(uintptr_t)addr, 5, PAGE_EXECUTE_READWRITE, &old)) { g_log.line("fix: %s: could not write at 0x%08lx", what, (unsigned long)addr); return 0; }
     memcpy((void *)(uintptr_t)(addr + 1), &rel, 4);
     VirtualProtect((void *)(uintptr_t)addr, 5, old, &old);
     FlushInstructionCache(GetCurrentProcess(), (void *)(uintptr_t)addr, 5);
-    LOG("fix: %s: on", what);
+    g_log.line("fix: %s: on", what);
     return 1;
 }
 
@@ -445,7 +413,7 @@ static int patch_call(uint32_t addr, const BYTE *expect, void *target, const cha
  * 0x4929A0, whose constructor 0x492980 fills in nothing. The play list is only set up by 0x4929D0,
  * called from the sound start-up (0x48BB5F). When a ditty is asked for before that has run, the
  * position is whatever was in memory and 0x492C18 reads far outside the object: a crash going into
- * a match (seen in the Wine harness, which has no sound device; docs/investigations.md 5.0.1).
+ * a match (seen in the Wine harness, which has no sound device).
  * Fix: the constructor also sets up the play list. [core] DittyFix=0 gives the original back.
  */
 static void *__fastcall fix_ditty_ctor(void *self)
@@ -462,12 +430,12 @@ static int patch_to_call(uint32_t addr, const BYTE *expect, void *target, const 
     BYTE code[5] = { 0xE8 };
     int32_t rel = (int32_t)((uint32_t)(uintptr_t)target - (addr + 5));
     memcpy(code + 1, &rel, 4);
-    if (memcmp((void *)(uintptr_t)addr, expect, 5)) { LOG("fix: %s: the code at 0x%08lx is not what was expected, left alone", what, (unsigned long)addr); return 0; }
-    if (!VirtualProtect((void *)(uintptr_t)addr, 5, PAGE_EXECUTE_READWRITE, &old)) { LOG("fix: %s: could not write at 0x%08lx", what, (unsigned long)addr); return 0; }
+    if (memcmp((void *)(uintptr_t)addr, expect, 5)) { g_log.line("fix: %s: the code at 0x%08lx is not what was expected, left alone", what, (unsigned long)addr); return 0; }
+    if (!VirtualProtect((void *)(uintptr_t)addr, 5, PAGE_EXECUTE_READWRITE, &old)) { g_log.line("fix: %s: could not write at 0x%08lx", what, (unsigned long)addr); return 0; }
     memcpy((void *)(uintptr_t)addr, code, 5);
     VirtualProtect((void *)(uintptr_t)addr, 5, old, &old);
     FlushInstructionCache(GetCurrentProcess(), (void *)(uintptr_t)addr, 5);
-    LOG("fix: %s: on", what);
+    g_log.line("fix: %s: on", what);
     return 1;
 }
 
@@ -478,13 +446,13 @@ static int patch_to_call(uint32_t addr, const BYTE *expect, void *target, const 
  * identifiers, which do not change), then GetCapabilities (which says whether the device is still
  * attached) and the list of its buttons and axes. On Windows 98 GetDeviceInfo cost nothing. On Windows
  * 10 and 11 it opens the device and the registry each time: measured on two PCs, 73% to 95% of the time
- * of a match frame, 9 ms to 30 ms a frame with stalls of 90 ms (docs/investigations.md 5.0.6).
+ * of a match frame, 9 ms to 30 ms a frame with stalls of 90 ms.
  * Fix: the first answer of GetDeviceInfo for each device is kept and given again; everything else is
  * asked of the device as before. The answers are forgotten when the game starts DirectInput again.
  * [core] DeviceInfoFix=0 gives the original back.
  */
-#define DI_INFO_SIZE 0x244                                 /* DIDEVICEINSTANCEA */
-static struct { void *dev; BYTE info[DI_INFO_SIZE]; } g_di[16];
+constexpr DWORD kDiInfoSize = 0x244;                        /* DIDEVICEINSTANCEA */
+static struct { void *dev; BYTE info[kDiInfoSize]; } g_di[16];
 static int g_di_n;
 static LONG g_di_asked, g_di_real;
 static CRITICAL_SECTION g_di_cs;
@@ -497,13 +465,13 @@ static HRESULT __stdcall di_info(void *dev, void *buf)
     int i;
     InterlockedIncrement(&g_di_asked);
     EnterCriticalSection(&g_di_cs);
-    for (i = 0; i < g_di_n; i++) if (g_di[i].dev == dev) { memcpy(buf, g_di[i].info, DI_INFO_SIZE); LeaveCriticalSection(&g_di_cs); return 0; }
+    for (i = 0; i < g_di_n; i++) if (g_di[i].dev == dev) { memcpy(buf, g_di[i].info, kDiInfoSize); LeaveCriticalSection(&g_di_cs); return 0; }
     LeaveCriticalSection(&g_di_cs);
     InterlockedIncrement(&g_di_real);
     hr = ((HRESULT (__stdcall *)(void *, void *))(*(void ***)dev)[15])(dev, buf);      /* GetDeviceInfo */
     if (hr == 0) {
         EnterCriticalSection(&g_di_cs);
-        if (g_di_n < 16) { g_di[g_di_n].dev = dev; memcpy(g_di[g_di_n].info, buf, DI_INFO_SIZE); g_di_n++; }
+        if (g_di_n < 16) { g_di[g_di_n].dev = dev; memcpy(g_di[g_di_n].info, buf, kDiInfoSize); g_di_n++; }
         LeaveCriticalSection(&g_di_cs);
     }
     return hr;
@@ -527,16 +495,21 @@ HRESULT __stdcall di_info_c(void *dev, void *buf) { return di_info(dev, buf); }
  * the game's own enumeration and passes on only those that are a keyboard, a mouse or a game controller. Every device is written to the log with its type and
  * whether it is attached. ControllerFix=0 gives the original back (the log lines stay).
  */
+#include "sdl3.inc"
+#include "pads_sdl.inc"
+
 struct di_instance {                    /* DIDEVICEINSTANCEA */
     DWORD size; GUID instance, product; DWORD type; char name[MAX_PATH], product_name[MAX_PATH];
 };
 typedef BOOL (WINAPI *di_enum_cb)(const di_instance *, void *);
 typedef HRESULT (__stdcall *di_enum_fn)(void *self, DWORD type, di_enum_cb cb, void *ctx, DWORD flags);
-#define DI_ENUM_SLOT 4
+constexpr int kDiEnumSlot = 4;
 static int g_controller_fix;
-static struct { void **table; di_enum_fn real; } g_dio[4];      /* method tables patched, and what was there */
+typedef HRESULT (__stdcall *di_create_fn)(void *self, const GUID *guid, void **out, void *outer);
+constexpr int kDiCreateSlot = 3;
+static struct { void **table; di_enum_fn real; di_create_fn real_create; } g_dio[4];      /* method tables patched, and what was there */
 static int g_dio_n;
-struct di_pass { di_enum_cb cb; void *ctx; GUID attached[64]; int n; int collecting; };
+struct di_pass { di_enum_cb cb; void *ctx; GUID attached[64]; int n; int collecting; int sdl_pads; };
 
 static BOOL WINAPI di_enum_each(const di_instance *d, void *ctx)
 {
@@ -549,10 +522,11 @@ static BOOL WINAPI di_enum_each(const di_instance *d, void *ctx)
            collections of a wireless receiver), 2 mouse, 3 keyboard, 4 joystick (game pads and wheels included).
            The game takes type 1 devices for game controllers as well; on one test PC 28 of them were attached. */
         int other = (d->type & 0xFF) == 1;
-        int drop = g_controller_fix && (!here || other);
-        LOG("input device: \"%s\" (\"%s\"), type 0x%lx, %s%s%s", d->name, d->product_name, (unsigned long)d->type,
+        int joystick = (d->type & 0xFF) == 4;
+        int drop = (g_controller_fix && (!here || other)) || (p->sdl_pads && joystick);
+        g_log.line("input device: \"%s\" (\"%s\"), type 0x%lx, %s%s%s", d->name, d->product_name, (unsigned long)d->type,
             here ? "attached" : "not attached", other ? ", not a keyboard, mouse or game controller" : "",
-            drop ? ": not given to the game (ControllerFix)" : "");
+            p->sdl_pads && joystick ? ": left to SDL3" : drop ? ": not given to the game (ControllerFix)" : "");
         if (drop) return TRUE;
     }
     return p->cb(d, p->ctx);
@@ -569,10 +543,32 @@ static HRESULT __stdcall di_enum(void *self, DWORD type, di_enum_cb cb, void *ct
     pass.cb = cb; pass.ctx = ctx; pass.n = 0; pass.collecting = 1;
     hr = real(self, type, di_enum_each, &pass, flags | 1 /* DIEDFL_ATTACHEDONLY */);
     pass.collecting = 0;
-    LOG("input devices asked for by the game (type %lu, flags 0x%lx): %d attached (result 0x%lx)", (unsigned long)type, (unsigned long)flags, pass.n, (unsigned long)hr);
+    g_log.line("input devices asked for by the game (type %lu, flags 0x%lx): %d attached (result 0x%lx)", (unsigned long)type, (unsigned long)flags, pass.n, (unsigned long)hr);
     if (hr != 0) return real(self, type, cb, ctx, flags);      /* could not tell which are attached: as the original */
+    pass.sdl_pads = g_pads.start();
     hr = real(self, type, di_enum_each, &pass, flags);
+    if (hr == 0 && pass.sdl_pads && (type == 0 || (type & 0xFF) == 4)) {       /* our four pads, after DirectInput's devices */
+        for (i = 0; i < kPads; i++) {
+            di_instance d;
+            memset(&d, 0, sizeof d);
+            d.size = sizeof d; d.instance = pad_guid(i); d.product = pad_guid(i); d.type = kPadDevType;
+            pad_name(i, d.name, sizeof d.name); pad_name(i, d.product_name, sizeof d.product_name);
+            g_log.line("input device: \"%s\", type 0x%lx: ours, attached while SDL3 has a pad in place %d", d.name, (unsigned long)d.type, i + 1);
+            if (!cb(&d, ctx)) break;
+        }
+    }
     return hr;
+}
+
+/* CreateDevice: our pads for our ids, DirectInput for everything else */
+static HRESULT __stdcall di_create(void *self, const GUID *guid, void **out, void *outer)
+{
+    di_create_fn real = NULL;
+    void *ours = pad_device(guid);
+    int i;
+    for (i = 0; i < g_dio_n; i++) if (g_dio[i].table == *(void ***)self) real = g_dio[i].real_create;
+    if (ours && out) { *out = ours; return 0; }
+    return real ? real(self, guid, out, outer) : E_FAIL;
 }
 
 static HRESULT WINAPI h_DirectInputCreateA(HINSTANCE inst, DWORD ver, void **out, void *outer)
@@ -585,14 +581,19 @@ static HRESULT WINAPI h_DirectInputCreateA(HINSTANCE inst, DWORD ver, void **out
         DWORD old;
         int i, known = 0;
         for (i = 0; i < g_dio_n; i++) if (g_dio[i].table == table) known = 1;
-        if (!known && g_dio_n < 4 && table[DI_ENUM_SLOT] != (void *)di_enum &&
-            VirtualProtect(&table[DI_ENUM_SLOT], sizeof(void *), PAGE_READWRITE, &old)) {
+        if (!known && g_dio_n < 4 && table[kDiEnumSlot] != (void *)di_enum &&
+            VirtualProtect(&table[kDiEnumSlot], sizeof(void *), PAGE_READWRITE, &old)) {
             g_dio[g_dio_n].table = table;
-            g_dio[g_dio_n].real = (di_enum_fn)table[DI_ENUM_SLOT];
+            g_dio[g_dio_n].real = (di_enum_fn)table[kDiEnumSlot];
+            g_dio[g_dio_n].real_create = (di_create_fn)table[kDiCreateSlot];
             g_dio_n++;
-            table[DI_ENUM_SLOT] = (void *)di_enum;
-            VirtualProtect(&table[DI_ENUM_SLOT], sizeof(void *), old, &old);
-            LOG("input: EnumDevices of DirectInput's method table at %p replaced", (void *)table);
+            table[kDiEnumSlot] = (void *)di_enum;
+            VirtualProtect(&table[kDiEnumSlot], sizeof(void *), old, &old);
+            if (VirtualProtect(&table[kDiCreateSlot], sizeof(void *), PAGE_READWRITE, &old)) {
+                table[kDiCreateSlot] = (void *)di_create;
+                VirtualProtect(&table[kDiCreateSlot], sizeof(void *), old, &old);
+            }
+            g_log.line("input: EnumDevices of DirectInput's method table at %p replaced", (void *)table);
         }
     }
     return hr;
@@ -610,7 +611,7 @@ static HRESULT WINAPI h_DirectInputCreateA(HINSTANCE inst, DWORD ver, void **out
 static HHOOK (WINAPI *o_SetWindowsHookExA)(int, HOOKPROC, HINSTANCE, DWORD);
 static BOOL (WINAPI *o_UnhookWindowsHookEx)(HHOOK);
 static BOOL (WINAPI *o_SetForegroundWindow)(HWND);
-#define FAKE_HOOK ((HHOOK)(uintptr_t)0x0BADF00D)
+static const HHOOK kFakeHook = (HHOOK)(uintptr_t)0x0BADF00D;
 
 /* [core] BlockWinKey=1 (decided 3 Dec 2026): the Windows keys do nothing while the game is in front, so a
    slip of the finger in play does not open the Start menu. Where the game asked for its own low-level
@@ -636,16 +637,16 @@ static HHOOK WINAPI h_SetWindowsHookExA(int id, HOOKPROC proc, HINSTANCE mod, DW
 {
     static LONG said;
     if (id == WH_KEYBOARD || id == WH_KEYBOARD_LL) {
-        if (!InterlockedExchange(&said, 1)) LOG("fix: the game's keyboard hooks are not installed (FocusFix)%s", g_block_winkey ? "; the Windows keys are blocked while the game is in front (BlockWinKey)" : "");
+        if (!InterlockedExchange(&said, 1)) g_log.line("fix: the game's keyboard hooks are not installed (FocusFix)%s", g_block_winkey ? "; the Windows keys are blocked while the game is in front (BlockWinKey)" : "");
         if (id == WH_KEYBOARD_LL && g_block_winkey) {
             HHOOK h = o_SetWindowsHookExA(WH_KEYBOARD_LL, winkey_proc, mod, 0);
-            return h ? h : FAKE_HOOK;
+            return h ? h : kFakeHook;
         }
-        return FAKE_HOOK;
+        return kFakeHook;
     }
     return o_SetWindowsHookExA(id, proc, mod, thread);
 }
-static BOOL WINAPI h_UnhookWindowsHookEx(HHOOK h) { return h == FAKE_HOOK ? TRUE : o_UnhookWindowsHookEx(h); }
+static BOOL WINAPI h_UnhookWindowsHookEx(HHOOK h) { return h == kFakeHook ? TRUE : o_UnhookWindowsHookEx(h); }
 static BOOL WINAPI h_SetForegroundWindow(HWND w)
 {
     HWND fg = GetForegroundWindow();
@@ -653,7 +654,7 @@ static BOOL WINAPI h_SetForegroundWindow(HWND w)
     static LONG said;
     if (fg && fg != w) GetWindowThreadProcessId(fg, &pid);
     if (pid && pid != GetCurrentProcessId()) {             /* another program is in front: leave it there */
-        if (!InterlockedExchange(&said, 1)) LOG("fix: SetForegroundWindow ignored while another program is in front (FocusFix)");
+        if (!InterlockedExchange(&said, 1)) g_log.line("fix: SetForegroundWindow ignored while another program is in front (FocusFix)");
         return TRUE;
     }
     return o_SetForegroundWindow(w);
@@ -662,7 +663,7 @@ static BOOL WINAPI h_SetForegroundWindow(HWND w)
 static void fixes_setup(HMODULE exe)
 {
     static const BYTE ditty[5] = { 0xE8, 0xC2, 0xFF, 0xFF, 0xFF };      /* 0x4929B9: call 0x492980 */
-    if (ini_int("DittyFix", 1)) patch_call(0x004929B9, ditty, (void *)fix_ditty_ctor, "ditty play list set up with its object (DittyFix)");
+    if (g_settings.get_int("DittyFix", 1)) patch_call(0x004929B9, ditty, (void *)fix_ditty_ctor, "ditty play list set up with its object (DittyFix)");
     /*
      * Original-game fault: the processor speed. The game times the processor for a second at start-up
      * (0x5C46B0, 0x5C4B00) and keeps the result in Hz in a signed 32-bit number (0x727A78): any processor
@@ -673,32 +674,32 @@ static void fixes_setup(HMODULE exe)
      * game tests (200 MHz for the movies, 890 MHz for the presets). The start-up is also a second
      * shorter. [core] CpuSpeedFix=0 gives the original back.
      */
-    if (ini_int("CpuSpeedFix", 1)) {
+    if (g_settings.get_int("CpuSpeedFix", 1)) {
         volatile LONG *speed = (volatile LONG *)0x00727A78;
-        if (*speed == 0) { *speed = 1000000000; LOG("fix: processor speed given to the game as 1 GHz, not measured (CpuSpeedFix): on"); }
-        else LOG("fix: processor speed: already %ld, left alone", (long)*speed);
+        if (*speed == 0) { *speed = 1000000000; g_log.line("fix: processor speed given to the game as 1 GHz, not measured (CpuSpeedFix): on"); }
+        else g_log.line("fix: processor speed: already %ld, left alone", (long)*speed);
     }
-    if (ini_int("FocusFix", 1)) {
-        g_block_winkey = ini_int("BlockWinKey", 1);
-        void *a = iat_hook(exe, "USER32.dll", "SetWindowsHookExA", (void *)h_SetWindowsHookExA);
-        void *b = iat_hook(exe, "USER32.dll", "UnhookWindowsHookEx", (void *)h_UnhookWindowsHookEx);
-        void *c = iat_hook(exe, "USER32.dll", "SetForegroundWindow", (void *)h_SetForegroundWindow);
+    if (g_settings.get_int("FocusFix", 1)) {
+        g_block_winkey = g_settings.get_int("BlockWinKey", 1);
+        void *a = ImportTable(exe).hook("USER32.dll", "SetWindowsHookExA", (void *)h_SetWindowsHookExA);
+        void *b = ImportTable(exe).hook("USER32.dll", "UnhookWindowsHookEx", (void *)h_UnhookWindowsHookEx);
+        void *c = ImportTable(exe).hook("USER32.dll", "SetForegroundWindow", (void *)h_SetForegroundWindow);
         o_SetWindowsHookExA = (HHOOK (WINAPI *)(int, HOOKPROC, HINSTANCE, DWORD))a;
         o_UnhookWindowsHookEx = (BOOL (WINAPI *)(HHOOK))b;
         o_SetForegroundWindow = (BOOL (WINAPI *)(HWND))c;
-        LOG("fix: Alt+Tab and the Windows key left to Windows (FocusFix): %s", a && b && c ? "on" : "an import was not found");
+        g_log.line("fix: Alt+Tab and the Windows key left to Windows (FocusFix): %s", a && b && c ? "on" : "an import was not found");
     }
     {
         static const BYTE info[5] = { 0x51, 0x55, 0xFF, 0x50, 0x3C };   /* 0x40E6DD: push ecx; push ebp; call [eax+0x3C] */
         void *o;
         InitializeCriticalSection(&g_di_cs);
-        g_controller_fix = ini_int("ControllerFix", 1);
-        o = iat_hook(exe, "DINPUT.dll", "DirectInputCreateA", (void *)h_DirectInputCreateA);
-        if (!o) LOG("fix: input devices: the exe does not import DirectInputCreateA, left alone");
+        g_controller_fix = g_settings.get_int("ControllerFix", 1);
+        o = ImportTable(exe).hook("DINPUT.dll", "DirectInputCreateA", (void *)h_DirectInputCreateA);
+        if (!o) g_log.line("fix: input devices: the exe does not import DirectInputCreateA, left alone");
         else {
             o_DirectInputCreateA = (HRESULT (WINAPI *)(HINSTANCE, DWORD, void **, void *))o;
-            LOG("fix: only attached game controllers given to the game (ControllerFix): %s", g_controller_fix ? "on" : "off, devices only listed");
-            if (ini_int("DeviceInfoFix", 1) && patch_to_call(0x0040E6DD, info, (void *)fix_di_info, "input device descriptions asked for once, not every frame (DeviceInfoFix)")) g_di_ready = 1;
+            g_log.line("fix: only attached game controllers given to the game (ControllerFix): %s", g_controller_fix ? "on" : "off, devices only listed");
+            if (g_settings.get_int("DeviceInfoFix", 1) && patch_to_call(0x0040E6DD, info, (void *)fix_di_info, "input device descriptions asked for once, not every frame (DeviceInfoFix)")) g_di_ready = 1;
         }
     }
 }
@@ -720,9 +721,9 @@ static void fixes_setup(HMODULE exe)
  * [core] TickLog=1 (Debug): every 5 s, the ticks counted against the ticks due, and the time spent in four
  * calls of the match loop.
  */
-#define TICK_COUNTER ((volatile DWORD *)0x008C0EBC)
-#define TICK_RATE    ((volatile DWORD *)0x00727AE4)
-#define TICK_RESYNCS ((volatile DWORD *)0x0076722C)
+static volatile DWORD *const kTickCounter = (volatile DWORD *)0x008C0EBC;
+static volatile DWORD *const kTickRate = (volatile DWORD *)0x00727AE4;
+static volatile DWORD *const kTickResyncs = (volatile DWORD *)0x0076722C;
 typedef void (CALLBACK *tick_cb)(UINT, UINT, DWORD_PTR, DWORD_PTR, DWORD_PTR);
 static DWORD (WINAPI *o_GetTickCount)(void);
 static DWORD g_tick_base;
@@ -731,32 +732,26 @@ static volatile DWORD_PTR g_tick_user;
 static volatile LONG g_tick_thread, g_tick_stop;
 static int g_nlsc;
 
-static double qpc_ms(void)
-{
-    LARGE_INTEGER t;
-    QueryPerformanceCounter(&t);
-    return (double)(t.QuadPart - g_qpc0.QuadPart) * 1000.0 / (double)g_qpf.QuadPart;
-}
 
 static DWORD WINAPI h_GetTickCount(void)
 {
-    return g_tick_base + (DWORD)(LONGLONG)qpc_ms();
+    return g_tick_base + (DWORD)(LONGLONG)g_time.now_ms();
 }
 
 static DWORD WINAPI tick_thread(LPVOID unused)
 {
     HANDLE timer = CreateWaitableTimerExW(NULL, NULL, 2 /* high resolution */, TIMER_ALL_ACCESS);
     double period, next;
-    DWORD rate = g_nlsc ? *TICK_RATE : 0;
+    DWORD rate = g_nlsc ? *kTickRate : 0;
     (void)unused;
-    if (!timer) { timer = CreateWaitableTimerW(NULL, TRUE, NULL); LOG("TimerFix: no high resolution timer here, using the system timer"); }
+    if (!timer) { timer = CreateWaitableTimerW(NULL, TRUE, NULL); g_log.line("TimerFix: no high resolution timer here, using the system timer"); }
     if (rate < 1 || rate > 10000) rate = 120;
     period = 1000.0 / rate;
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
-    LOG("TimerFix: our thread drives the game's tick at %lu a second", rate);
-    next = qpc_ms() + period;
+    g_log.line("TimerFix: our thread drives the game's tick at %lu a second", rate);
+    next = g_time.now_ms() + period;
     while (!g_tick_stop) {
-        double wait = next - qpc_ms();
+        double wait = next - g_time.now_ms();
         tick_cb cb = g_tick_cb;
         DWORD before;
         int i;
@@ -766,12 +761,12 @@ static DWORD WINAPI tick_thread(LPVOID unused)
             if (SetWaitableTimer(timer, &due, 0, NULL, NULL, FALSE)) WaitForSingleObject(timer, 100);
         }
         if (g_tick_stop || !cb) break;
-        before = g_nlsc ? *TICK_COUNTER : 0;
+        before = g_nlsc ? *kTickCounter : 0;
         cb(1, 0, g_tick_user, 0, 0);
         /* the game's thread must have counted this tick before the next is given (a held clock counts none) */
-        for (i = 0; g_nlsc && *TICK_COUNTER == before && i < 200; i++) SwitchToThread();
+        for (i = 0; g_nlsc && *kTickCounter == before && i < 200; i++) SwitchToThread();
         next += period;
-        if (qpc_ms() - next > 250.0) next = qpc_ms() + period;        /* a long stall: start again from now */
+        if (g_time.now_ms() - next > 250.0) next = g_time.now_ms() + period;        /* a long stall: start again from now */
     }
     if (timer) CloseHandle(timer);
     InterlockedExchange(&g_tick_thread, 0);
@@ -798,12 +793,12 @@ static MMRESULT WINAPI h_timeKillEvent(UINT id)
 }
 
 /* calls in the match loop's running case (0x610179) and inside one frame (0x419B20, 0x4198A0), timed (TickLog) */
-#define TW_N 14
-static const char *const tw_name[TW_N] = { "simulation", "network", "FRAME (all of draw and flip)", "after frame", "script idle 1", "script idle 2", "0x41A0C0", "0x4153A0", "select buffer", "clear", "scene draw", "frame end", "unlock", "flip" };
-extern "C" { void *tw_ret[TW_N]; void tw0(void); void tw1(void); void tw2(void); void tw3(void); void tw4(void); void tw5(void); void tw6(void); void tw7(void); void tw8(void); void tw9(void); void tw10(void); void tw11(void); void tw12(void); void tw13(void); }
-static LARGE_INTEGER tw_t0[TW_N];
-static volatile LONG tw_calls[TW_N];
-static double tw_ms[TW_N], tw_max[TW_N];
+constexpr int kTwCount = 14;
+static const char *const tw_name[kTwCount] = { "simulation", "network", "FRAME (all of draw and flip)", "after frame", "script idle 1", "script idle 2", "0x41A0C0", "0x4153A0", "select buffer", "clear", "scene draw", "frame end", "unlock", "flip" };
+extern "C" { void *tw_ret[kTwCount]; void tw0(void); void tw1(void); void tw2(void); void tw3(void); void tw4(void); void tw5(void); void tw6(void); void tw7(void); void tw8(void); void tw9(void); void tw10(void); void tw11(void); void tw12(void); void tw13(void); }
+static LARGE_INTEGER tw_t0[kTwCount];
+static volatile LONG tw_calls[kTwCount];
+static double tw_ms[kTwCount], tw_max[kTwCount];
 static volatile LONG g_in_frame;          /* inside 0x419B20 called from the match loop (for the profiler) */
 extern "C" void __cdecl tw_enter(int n) { QueryPerformanceCounter(&tw_t0[n]); if (n == 2) g_in_frame = 1; }
 extern "C" void __cdecl tw_leave(int n)
@@ -811,7 +806,7 @@ extern "C" void __cdecl tw_leave(int n)
     LARGE_INTEGER t;
     double ms;
     QueryPerformanceCounter(&t);
-    ms = (double)(t.QuadPart - tw_t0[n].QuadPart) * 1000.0 / (double)g_qpf.QuadPart;
+    ms = g_time.ticks_to_ms(t.QuadPart - tw_t0[n].QuadPart);
     tw_ms[n] += ms;
     if (ms > tw_max[n]) tw_max[n] = ms;
     InterlockedIncrement(&tw_calls[n]);
@@ -846,9 +841,9 @@ static void WINAPI h_Sleep(DWORD ms)
 {
     double t0, d;
     if (GetCurrentThreadId() != g_main_thread) { o_Sleep(ms); return; }
-    t0 = qpc_ms();
+    t0 = g_time.now_ms();
     o_Sleep(ms);
-    d = qpc_ms() - t0;
+    d = g_time.now_ms() - t0;
     g_sleep_ms += d;
     if (d > g_sleep_max) g_sleep_max = d;
     InterlockedIncrement(&g_sleep_calls);
@@ -876,7 +871,7 @@ static BOOL (WINAPI *o_FlushFileBuffers)(HANDLE);
 static void b_rec(int api, double t0, void *ret, DWORD bytes)
 {
     struct bstat *b = &g_b[api];
-    double ms = qpc_ms() - t0;
+    double ms = g_time.now_ms() - t0;
     uint32_t at = (uint32_t)(uintptr_t)ret;
     int i, low = 0;
     b->calls++; b->ms += ms; b->bytes += bytes;
@@ -889,25 +884,25 @@ static void b_rec(int api, double t0, void *ret, DWORD bytes)
 }
 #define B_MAIN (GetCurrentThreadId() == g_main_thread)
 static BOOL WINAPI hb_ReadFile(HANDLE h, LPVOID p, DWORD n, LPDWORD got, LPOVERLAPPED ov)
-{ double t; BOOL r; if (!B_MAIN) return o_ReadFile(h, p, n, got, ov); t = qpc_ms(); r = o_ReadFile(h, p, n, got, ov); b_rec(B_READ, t, __builtin_return_address(0), n); return r; }
+{ double t; BOOL r; if (!B_MAIN) return o_ReadFile(h, p, n, got, ov); t = g_time.now_ms(); r = o_ReadFile(h, p, n, got, ov); b_rec(B_READ, t, __builtin_return_address(0), n); return r; }
 static BOOL WINAPI hb_WriteFile(HANDLE h, LPCVOID p, DWORD n, LPDWORD got, LPOVERLAPPED ov)
-{ double t; BOOL r; if (!B_MAIN) return o_WriteFile(h, p, n, got, ov); t = qpc_ms(); r = o_WriteFile(h, p, n, got, ov); b_rec(B_WRITE, t, __builtin_return_address(0), n); return r; }
+{ double t; BOOL r; if (!B_MAIN) return o_WriteFile(h, p, n, got, ov); t = g_time.now_ms(); r = o_WriteFile(h, p, n, got, ov); b_rec(B_WRITE, t, __builtin_return_address(0), n); return r; }
 static DWORD WINAPI hb_SetFilePointer(HANDLE h, LONG lo, PLONG hi, DWORD how)
-{ double t; DWORD r; if (!B_MAIN) return o_SetFilePointer(h, lo, hi, how); t = qpc_ms(); r = o_SetFilePointer(h, lo, hi, how); b_rec(B_SEEK, t, __builtin_return_address(0), 0); return r; }
+{ double t; DWORD r; if (!B_MAIN) return o_SetFilePointer(h, lo, hi, how); t = g_time.now_ms(); r = o_SetFilePointer(h, lo, hi, how); b_rec(B_SEEK, t, __builtin_return_address(0), 0); return r; }
 static HANDLE WINAPI hb_CreateFileA(LPCSTR n, DWORD a, DWORD sh, LPSECURITY_ATTRIBUTES sa, DWORD cr, DWORD fl, HANDLE tp)
-{ double t; HANDLE r; if (!B_MAIN) return o_CreateFileA2(n, a, sh, sa, cr, fl, tp); t = qpc_ms(); r = o_CreateFileA2(n, a, sh, sa, cr, fl, tp); b_rec(B_CREATE, t, __builtin_return_address(0), 0); return r; }
+{ double t; HANDLE r; if (!B_MAIN) return o_CreateFileA2(n, a, sh, sa, cr, fl, tp); t = g_time.now_ms(); r = o_CreateFileA2(n, a, sh, sa, cr, fl, tp); b_rec(B_CREATE, t, __builtin_return_address(0), 0); return r; }
 static DWORD WINAPI hb_GetFileSize(HANDLE h, LPDWORD hi)
-{ double t; DWORD r; if (!B_MAIN) return o_GetFileSize(h, hi); t = qpc_ms(); r = o_GetFileSize(h, hi); b_rec(B_SIZE, t, __builtin_return_address(0), 0); return r; }
+{ double t; DWORD r; if (!B_MAIN) return o_GetFileSize(h, hi); t = g_time.now_ms(); r = o_GetFileSize(h, hi); b_rec(B_SIZE, t, __builtin_return_address(0), 0); return r; }
 static void WINAPI hb_EnterCriticalSection(LPCRITICAL_SECTION cs)
-{ double t; if (!B_MAIN) { o_EnterCriticalSection(cs); return; } t = qpc_ms(); o_EnterCriticalSection(cs); b_rec(B_ENTERCS, t, __builtin_return_address(0), 0); }
+{ double t; if (!B_MAIN) { o_EnterCriticalSection(cs); return; } t = g_time.now_ms(); o_EnterCriticalSection(cs); b_rec(B_ENTERCS, t, __builtin_return_address(0), 0); }
 static DWORD WINAPI hb_WaitForSingleObject(HANDLE h, DWORD ms)
-{ double t; DWORD r; if (!B_MAIN) return o_WaitForSingleObject(h, ms); t = qpc_ms(); r = o_WaitForSingleObject(h, ms); b_rec(B_WAIT1, t, __builtin_return_address(0), 0); return r; }
+{ double t; DWORD r; if (!B_MAIN) return o_WaitForSingleObject(h, ms); t = g_time.now_ms(); r = o_WaitForSingleObject(h, ms); b_rec(B_WAIT1, t, __builtin_return_address(0), 0); return r; }
 static DWORD WINAPI hb_WaitForMultipleObjectsEx(DWORD n, const HANDLE *h, BOOL all, DWORD ms, BOOL al)
-{ double t; DWORD r; if (!B_MAIN) return o_WaitForMultipleObjectsEx(n, h, all, ms, al); t = qpc_ms(); r = o_WaitForMultipleObjectsEx(n, h, all, ms, al); b_rec(B_WAITN, t, __builtin_return_address(0), 0); return r; }
+{ double t; DWORD r; if (!B_MAIN) return o_WaitForMultipleObjectsEx(n, h, all, ms, al); t = g_time.now_ms(); r = o_WaitForMultipleObjectsEx(n, h, all, ms, al); b_rec(B_WAITN, t, __builtin_return_address(0), 0); return r; }
 static DWORD WINAPI hb_SleepEx(DWORD ms, BOOL al)
-{ double t; DWORD r; if (!B_MAIN) return o_SleepEx(ms, al); t = qpc_ms(); r = o_SleepEx(ms, al); b_rec(B_SLEEPEX, t, __builtin_return_address(0), 0); return r; }
+{ double t; DWORD r; if (!B_MAIN) return o_SleepEx(ms, al); t = g_time.now_ms(); r = o_SleepEx(ms, al); b_rec(B_SLEEPEX, t, __builtin_return_address(0), 0); return r; }
 static BOOL WINAPI hb_FlushFileBuffers(HANDLE h)
-{ double t; BOOL r; if (!B_MAIN) return o_FlushFileBuffers(h); t = qpc_ms(); r = o_FlushFileBuffers(h); b_rec(B_FLUSH, t, __builtin_return_address(0), 0); return r; }
+{ double t; BOOL r; if (!B_MAIN) return o_FlushFileBuffers(h); t = g_time.now_ms(); r = o_FlushFileBuffers(h); b_rec(B_FLUSH, t, __builtin_return_address(0), 0); return r; }
 
 /* one line per call that took 1 ms or more in the period, then the figures start again */
 static void b_report(void)
@@ -927,27 +922,27 @@ static void b_report(void)
                 addr_name(snap[i].site[j].at, at, sizeof at);
                 n += _snprintf(line + n, sizeof line - n, "; from %s %ld calls %.0f ms", at, snap[i].site[j].calls, snap[i].site[j].ms);
             }
-        LOG("%s", line);
+        g_log.line("%s", line);
     }
 }
 
 static DWORD WINAPI ticklog_thread(LPVOID unused)
 {
-    DWORD t0 = *TICK_COUNTER, r0 = *TICK_RESYNCS;
-    double m0 = qpc_ms(), s0[TW_N] = { 0 };
-    LONG c0[TW_N] = { 0 };
+    DWORD t0 = *kTickCounter, r0 = *kTickResyncs;
+    double m0 = g_time.now_ms(), s0[kTwCount] = { 0 };
+    LONG c0[kTwCount] = { 0 };
     (void)unused;
     for (;;) {
-        DWORD t, r, rate = *TICK_RATE ? *TICK_RATE : 120;
+        DWORD t, r, rate = *kTickRate ? *kTickRate : 120;
         double m, due;
         char line[1600];
         int n, len = 0;
         static LONG sc0; static double ss0;
         Sleep(5000);
-        t = *TICK_COUNTER; r = *TICK_RESYNCS; m = qpc_ms();
+        t = *kTickCounter; r = *kTickResyncs; m = g_time.now_ms();
         due = (m - m0) * rate / 1000.0;
         line[0] = 0;
-        for (n = 0; n < TW_N; n++) {
+        for (n = 0; n < kTwCount; n++) {
             LONG c = tw_calls[n];
             double sm = tw_ms[n];
             if (c != c0[n]) len += _snprintf(line + len, sizeof line - len, "; %s %ld, %.0f ms, max %.1f", tw_name[n], c - c0[n], sm - s0[n], tw_max[n]);
@@ -956,7 +951,7 @@ static DWORD WINAPI ticklog_thread(LPVOID unused)
         { static LONG a0, r0_; if (g_di_asked != a0) { len += _snprintf(line + len, sizeof line - len, "; device descriptions asked %ld times, %ld from the device", g_di_asked - a0, g_di_real - r0_); a0 = g_di_asked; r0_ = g_di_real; } }
         if (g_sleep_calls != sc0) len += _snprintf(line + len, sizeof line - len, "; Sleep on the main thread %ld calls, %.0f ms, longest %.1f", g_sleep_calls - sc0, g_sleep_ms - ss0, g_sleep_max);
         sc0 = g_sleep_calls; ss0 = g_sleep_ms; g_sleep_max = 0;
-        LOG("TickLog: %lu ticks in %.0f ms, %.0f due (%.1f%% of real time)%s%s", t - t0, m - m0, due, due > 0 ? (t - t0) * 100.0 / due : 0.0,
+        g_log.line("TickLog: %lu ticks in %.0f ms, %.0f due (%.1f%% of real time)%s%s", t - t0, m - m0, due, due > 0 ? (t - t0) * 100.0 / due : 0.0,
             r != r0 ? "; the game's timer started again from now" : "", line);
         b_report();
         t0 = t; r0 = r; m0 = m;
@@ -970,8 +965,8 @@ static DWORD WINAPI ticklog_thread(LPVOID unused)
  * count. Every 30 s the log gets the busiest places (64-byte blocks of code), once for all samples and
  * once for those taken when the frame had already lasted more than 25 ms (the stalls).
  */
-#define PROF_MAX 40000
-static struct psample { uint32_t ip, caller; unsigned char late; } g_ps[PROF_MAX];
+constexpr int kProfMax = 40000;
+static struct psample { uint32_t ip, caller; unsigned char late; } g_ps[kProfMax];
 static volatile LONG g_ps_n;
 static uint32_t g_exe_lo, g_exe_hi, g_drv_lo, g_drv_hi;
 
@@ -1037,13 +1032,13 @@ static int prof_cmp(const void *a, const void *b)
 /* the busiest (place, caller) pairs among the samples with late >= min_late */
 static void prof_report(const struct psample *ps, int n, int min_late, const char *title)
 {
-    static uint32_t key[PROF_MAX][2];
-    static int runs[PROF_MAX][2];                 /* start index, length */
+    static uint32_t key[kProfMax][2];
+    static int runs[kProfMax][2];                 /* start index, length */
     struct { uint32_t k[2]; int c; } top[16];
     int i, j, m = 0, run, nruns = 0, ntop = 0;
     char a[96], b[96];
     for (i = 0; i < n; i++) if (ps[i].late >= min_late) { key[m][0] = ps[i].ip & ~15u; key[m][1] = ps[i].caller & ~63u; m++; }
-    if (!m) { LOG("Profile, %s: no samples", title); return; }
+    if (!m) { g_log.line("Profile, %s: no samples", title); return; }
     qsort(key, m, sizeof key[0], prof_cmp);
     for (i = 0; i < m; i += run) {
         for (run = 1; i + run < m && key[i + run][0] == key[i][0] && key[i + run][1] == key[i][1]; run++) ;
@@ -1055,26 +1050,26 @@ static void prof_report(const struct psample *ps, int n, int min_late, const cha
         top[ntop].k[0] = key[runs[best][0]][0]; top[ntop].k[1] = key[runs[best][0]][1]; top[ntop].c = runs[best][1];
         runs[best][1] = 0;
     }
-    LOG("Profile, %s: %d samples. Busiest places (16-byte blocks) and their nearest caller in the game:", title, m);
+    g_log.line("Profile, %s: %d samples. Busiest places (16-byte blocks) and their nearest caller in the game:", title, m);
     for (j = 0; j < ntop; j++) {
         export_name(top[j].k[0], a, sizeof a);
         addr_name(top[j].k[1], b, sizeof b);
-        LOG("  %5.1f%%  %-48s <- %s", top[j].c * 100.0 / m, a, top[j].k[1] ? b : "(none found)");
+        g_log.line("  %5.1f%%  %-48s <- %s", top[j].c * 100.0 / m, a, top[j].k[1] ? b : "(none found)");
     }
 }
 
 static DWORD WINAPI prof_thread(LPVOID arg)
 {
     HANDLE main_thread = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, FALSE, (DWORD)(uintptr_t)arg);
-    static struct psample copy[PROF_MAX];
+    static struct psample copy[kProfMax];
     DWORD last = GetTickCount();
-    if (!main_thread) { LOG("Profile: the main thread could not be opened"); return 0; }
+    if (!main_thread) { g_log.line("Profile: the main thread could not be opened"); return 0; }
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
-    LOG("Profile: sampling the main thread during match frames");
+    g_log.line("Profile: sampling the main thread during match frames");
     for (;;) {
         Sleep(1);
         if (!g_drv_lo) mod_range(GetModuleHandleA("dx7z.dll"), &g_drv_lo, &g_drv_hi);
-        if (g_in_frame && g_ps_n < PROF_MAX) {
+        if (g_in_frame && g_ps_n < kProfMax) {
             CONTEXT c;
             static uint32_t stack[2048];
             int have = 0, i;
@@ -1091,7 +1086,7 @@ static DWORD WINAPI prof_thread(LPVOID arg)
                     memcpy(stack, (void *)(uintptr_t)c.Esp, (size_t)have * 4);
                 }
                 QueryPerformanceCounter(&now);
-                age = (double)(now.QuadPart - tw_t0[2].QuadPart) * 1000.0 / (double)g_qpf.QuadPart;
+                age = g_time.ticks_to_ms(now.QuadPart - tw_t0[2].QuadPart);
                 ResumeThread(main_thread);
                 {
                     struct psample *p = &g_ps[g_ps_n];
@@ -1121,7 +1116,7 @@ static DWORD WINAPI prof_thread(LPVOID arg)
 
 static void clock_setup(HMODULE exe, int nlsc)
 {
-    static const struct { uint32_t at; BYTE code[5]; void (*to)(void); } tw[TW_N] = {
+    static const struct { uint32_t at; BYTE code[5]; void (*to)(void); } tw[kTwCount] = {
         { 0x00610182, { 0xE8, 0x89, 0xFD, 0xFF, 0xFF }, tw0 },
         { 0x006101CB, { 0xE8, 0xF0, 0x4C, 0xE6, 0xFF }, tw1 },
         { 0x00610232, { 0xE8, 0xE9, 0x98, 0xE0, 0xFF }, tw2 },
@@ -1139,24 +1134,24 @@ static void clock_setup(HMODULE exe, int nlsc)
     };
     int n;
     g_nlsc = nlsc;
-    if (ini_int("TimerFix", 0)) {
+    if (g_settings.get_int("TimerFix", 0)) {
         g_tick_base = GetTickCount();
-        o_GetTickCount = (DWORD (WINAPI *)(void))iat_hook(exe, "KERNEL32.dll", "GetTickCount", (void *)h_GetTickCount);
-        if (iat_hook(exe, "WINMM.dll", "timeSetEvent", (void *)h_timeSetEvent) && iat_hook(exe, "WINMM.dll", "timeKillEvent", (void *)h_timeKillEvent))
-            LOG("fix: the game clock driven by the performance counter (TimerFix): on");
-        else LOG("fix: TimerFix: the exe's timer imports were not found, left alone");
+        o_GetTickCount = (DWORD (WINAPI *)(void))ImportTable(exe).hook("KERNEL32.dll", "GetTickCount", (void *)h_GetTickCount);
+        if (ImportTable(exe).hook("WINMM.dll", "timeSetEvent", (void *)h_timeSetEvent) && ImportTable(exe).hook("WINMM.dll", "timeKillEvent", (void *)h_timeKillEvent))
+            g_log.line("fix: the game clock driven by the performance counter (TimerFix): on");
+        else g_log.line("fix: TimerFix: the exe's timer imports were not found, left alone");
     }
-    if (NBA2001_DEBUG && nlsc && ini_int("TickLog", 0)) {
-        for (n = 0; n < TW_N; n++) patch_call(tw[n].at, tw[n].code, (void *)tw[n].to, tw_name[n]);
+    if (NBA2001_DEBUG && nlsc && g_settings.get_int("TickLog", 0)) {
+        for (n = 0; n < kTwCount; n++) patch_call(tw[n].at, tw[n].code, (void *)tw[n].to, tw_name[n]);
         g_main_thread = GetCurrentThreadId();               /* the core is loaded on the game's main thread */
-        o_Sleep = (void (WINAPI *)(DWORD))iat_hook(exe, "KERNEL32.dll", "Sleep", (void *)h_Sleep);
+        o_Sleep = (void (WINAPI *)(DWORD))ImportTable(exe).hook("KERNEL32.dll", "Sleep", (void *)h_Sleep);
         if (!o_Sleep) o_Sleep = Sleep;
-#define BH(fn, slot) do { void *o_ = iat_hook(exe, "KERNEL32.dll", #fn, (void *)hb_##fn); *(void **)&slot = o_ ? o_ : (void *)fn; } while (0)
+#define BH(fn, slot) do { void *o_ = ImportTable(exe).hook("KERNEL32.dll", #fn, (void *)hb_##fn); *(void **)&slot = o_ ? o_ : (void *)fn; } while (0)
         BH(ReadFile, o_ReadFile); BH(WriteFile, o_WriteFile); BH(SetFilePointer, o_SetFilePointer); BH(GetFileSize, o_GetFileSize);
         BH(EnterCriticalSection, o_EnterCriticalSection); BH(WaitForSingleObject, o_WaitForSingleObject);
         BH(WaitForMultipleObjectsEx, o_WaitForMultipleObjectsEx); BH(SleepEx, o_SleepEx); BH(FlushFileBuffers, o_FlushFileBuffers);
-        { void *o_ = iat_hook(exe, "KERNEL32.dll", "CreateFileA", (void *)hb_CreateFileA); *(void **)&o_CreateFileA2 = o_ ? o_ : (void *)CreateFileA; }
-        if (ini_int("Profile", 0)) {
+        { void *o_ = ImportTable(exe).hook("KERNEL32.dll", "CreateFileA", (void *)hb_CreateFileA); *(void **)&o_CreateFileA2 = o_ ? o_ : (void *)CreateFileA; }
+        if (g_settings.get_int("Profile", 0)) {
             mod_range(exe, &g_exe_lo, &g_exe_hi);
             CloseHandle(CreateThread(NULL, 0, prof_thread, (LPVOID)(uintptr_t)g_main_thread, 0, NULL));
         }
@@ -1204,7 +1199,7 @@ static LONG WINAPI crash_filter(EXCEPTION_POINTERS *ep)
     nba2001_log_path(g_exe_dir, "crash.txt", g_crash_path, sizeof g_crash_path);    /* the folder is made only now */
     f = CreateFileA(g_crash_path, GENERIC_WRITE, FILE_SHARE_READ, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
     addr_name((uint32_t)(uintptr_t)r->ExceptionAddress, at, sizeof at);
-    LOG("CRASH: exception 0x%08lx at %s; report: %s", r->ExceptionCode, at, g_crash_path);
+    g_log.line("CRASH: exception 0x%08lx at %s; report: %s", r->ExceptionCode, at, g_crash_path);
     if (f == INVALID_HANDLE_VALUE) return EXCEPTION_CONTINUE_SEARCH;
     crash_line(f, "NBA Live 2001 fixes: crash report (nba2001core %s %s)", NBA2001_VERSION_LINE, NBA2001_BUILD_NAME);
     crash_line(f, "exception 0x%08lx at %s, thread %lu", r->ExceptionCode, at, GetCurrentThreadId());
@@ -1254,7 +1249,7 @@ static LPTOP_LEVEL_EXCEPTION_FILTER WINAPI h_SetUnhandledExceptionFilter(LPTOP_L
 static DWORD WINAPI test_crash(LPVOID arg)
 {
     Sleep((DWORD)(uintptr_t)arg * 1000);
-    LOG("TestCrash: writing to address 0 now");
+    g_log.line("TestCrash: writing to address 0 now");
     *(volatile int *)0 = 1;
     return 0;
 }
@@ -1262,71 +1257,77 @@ static DWORD WINAPI test_crash(LPVOID arg)
 static void crash_setup(HMODULE exe)
 {
     int t;
-    if (!ini_int("CrashReport", 1)) return;
+    if (!g_settings.get_int("CrashReport", 1)) return;
     SetUnhandledExceptionFilter(crash_filter);
-    iat_hook(exe, "KERNEL32.dll", "SetUnhandledExceptionFilter", (void *)h_SetUnhandledExceptionFilter);
-    LOG("crash report: on (crash.txt in the session's log folder)");
-    t = NBA2001_DEBUG ? ini_int("TestCrash", 0) : 0;
+    ImportTable(exe).hook("KERNEL32.dll", "SetUnhandledExceptionFilter", (void *)h_SetUnhandledExceptionFilter);
+    g_log.line("crash report: on (crash.txt in the session's log folder)");
+    t = NBA2001_DEBUG ? g_settings.get_int("TestCrash", 0) : 0;
     if (t > 0) CloseHandle(CreateThread(NULL, 0, test_crash, (LPVOID)(uintptr_t)t, 0, NULL));
 }
 
 /* ------------------------------------------------------------------------- */
 /* start                                                                     */
 /* ------------------------------------------------------------------------- */
+#include "sound_sdl.inc"
+
+#include "rumble_events.inc"
+
 static void start(void)
 {
     HMODULE exe = GetModuleHandleA(NULL), setup;
     char path[MAX_PATH], hex[65], ev[64], *s;
     DWORD size = 0;
-    HANDLE ready;
-    int kind;
-    QueryPerformanceFrequency(&g_qpf);
-    QueryPerformanceCounter(&g_qpc0);
-    InitializeCriticalSection(&g_cs);
+    exe::Kind kind;
+    g_time.init();
+    g_log.init(&g_time, 2400);
     GetModuleFileNameA(NULL, g_exe_dir, sizeof g_exe_dir);
     _snprintf(path, sizeof path, "%s", g_exe_dir);
     s = strrchr(g_exe_dir, '\\');
     if (s) s[1] = 0;
-    _snprintf(g_ini, sizeof g_ini, "%snba2001fix.ini", g_exe_dir);
-    if (ini_int("Log", NBA2001_LOG_DEFAULT)) {
+    g_settings.init(g_exe_dir, "core");
+    if (g_settings.get_int("Log", NBA2001_LOG_DEFAULT)) {
         char lp[MAX_PATH];
         nba2001_log_path(g_exe_dir, "core.log", lp, sizeof lp);
-        g_log = CreateFileA(lp, GENERIC_WRITE, FILE_SHARE_READ, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+        g_log.open(lp);
     }
-    LOG("nba2001core %s %s, game folder %s", NBA2001_VERSION_LINE, NBA2001_BUILD_NAME, g_exe_dir);
-    kind = exe_identify(path, &size, hex);
-    LOG("exe: %s, %lu bytes, SHA-256 %s: %s", path, size, kind ? hex : "-",
-        kind == EXE_NLSC ? "the NLSC Windows 10 Fix exe (reference)" : "NOT the reference exe: general answers only");
+    g_log.line("nba2001core %s %s, game folder %s", NBA2001_VERSION_LINE, NBA2001_BUILD_NAME, g_exe_dir);
+    kind = exe::identify(path, &size, hex);
+    g_log.line("exe: %s, %lu bytes, SHA-256 %s: %s", path, size, kind ? hex : "-",
+        kind == exe::Nlsc ? "the NLSC Windows 10 Fix exe (reference)" : "NOT the reference exe: general answers only");
     crash_setup(exe);
     registry_setup(exe);
-    if (kind == EXE_NLSC) fixes_setup(exe);
-    clock_setup(exe, kind == EXE_NLSC);
-    g_thrashlog = NBA2001_DEBUG ? ini_int("ThrashLog", 0) : 0;
+    if (kind == exe::Nlsc) fixes_setup(exe);
+    clock_setup(exe, kind == exe::Nlsc);
+    g_thrashlog = NBA2001_DEBUG ? g_settings.get_int("ThrashLog", 0) : 0;
     if (g_thrashlog == 2) SetEnvironmentVariableA("NBA2001_THRASH_MODE", "times");   /* ThrashLog=2: per-second totals only */
-    g_log_opens = NBA2001_DEBUG && ini_int("LogFileOpens", 0);
-    o_LoadLibraryA = (LoadLibraryA_fn)iat_hook(exe, "KERNEL32.dll", "LoadLibraryA", (void *)h_LoadLibraryA);
-    if (!o_LoadLibraryA) { o_LoadLibraryA = LoadLibraryA; LOG("LoadLibraryA hook: FAILED"); }
+    g_log_opens = NBA2001_DEBUG && g_settings.get_int("LogFileOpens", 0);
+    o_LoadLibraryA = (LoadLibraryA_fn)ImportTable(exe).hook("KERNEL32.dll", "LoadLibraryA", (void *)h_LoadLibraryA);
+    if (!o_LoadLibraryA) { o_LoadLibraryA = LoadLibraryA; g_log.line("LoadLibraryA hook: FAILED"); }
     if (g_log_opens) {
-        o_CreateFileA = (CreateFileA_fn)iat_hook(exe, "KERNEL32.dll", "CreateFileA", (void *)h_CreateFileA);
+        o_CreateFileA = (CreateFileA_fn)ImportTable(exe).hook("KERNEL32.dll", "CreateFileA", (void *)h_CreateFileA);
         setup = GetModuleHandleA("3DSetup.dll");
-        if (setup) iat_hook(setup, "KERNEL32.dll", "CreateFileA", (void *)h_CreateFileA);
-        if (!o_CreateFileA) { o_CreateFileA = CreateFileA; LOG("CreateFileA hook: FAILED"); }
+        if (setup) ImportTable(setup).hook("KERNEL32.dll", "CreateFileA", (void *)h_CreateFileA);
+        if (!o_CreateFileA) { o_CreateFileA = CreateFileA; g_log.line("CreateFileA hook: FAILED"); }
     }
-    LOG("settings: ThrashLog=%d LogFileOpens=%d", g_thrashlog, g_log_opens);
+    g_log.line("settings: ThrashLog=%d LogFileOpens=%d", g_thrashlog, g_log_opens);
+    g_reference_exe = kind == exe::Nlsc;
+    if (kind == exe::Nlsc) sound_install(exe);
+    if (kind == exe::Nlsc) rumble_hooks();
     _snprintf(ev, sizeof ev, "NBA2001CORE_READY_%lu", GetCurrentProcessId());
-    ready = OpenEventA(EVENT_MODIFY_STATE, FALSE, ev);
-    if (ready) { SetEvent(ready); CloseHandle(ready); }
-    LOG("core ready%s", ready ? "" : " (no launcher waiting)");
+    Handle ready(OpenEventA(EVENT_MODIFY_STATE, FALSE, ev));   /* the launcher waits for this */
+    if (ready.ok()) SetEvent(ready);
+    g_log.line("core ready%s", ready.ok() ? "" : " (no launcher waiting)");
 }
 
-BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
+}  /* namespace core */
+}  /* namespace nba2001 */
+
+extern "C" BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
 {
     (void)reserved;
     if (reason == DLL_PROCESS_ATTACH) {
         DisableThreadLibraryCalls(inst);
-        start();
+        nba2001::core::start();
     }
     return TRUE;
 }
-
-NBA2001_C_END

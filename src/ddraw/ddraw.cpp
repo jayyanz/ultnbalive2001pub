@@ -1,7 +1,7 @@
 /*
  * ddraw.dll: our own DirectDraw 7 / Direct3D 7 on Direct3D 11, for NBA Live 2001's THRASH driver
  * dx7z.dll. Release 2 proof of concept, stage A: set-up, the flipping chain, Lock, Unlock and Flip,
- * shown through Direct3D 11. That is what the movies and the menus use (docs/investigations.md 3, 4).
+ * shown through Direct3D 11. That is what the movies and the menus use.
  *
  * How it is built:
  *  - Every interface dx7z.dll asks for is handed out with a complete vtable. A method is a generated
@@ -19,7 +19,13 @@
  *
  * Direct3D 11 is loaded at run time (d3d11.dll is not a Windows 98 import).
  * Log: logs\<session>\ddraw.log ([ddraw] Log=0/1 in nba2001fix.ini; default on in the Debug build).
- * Restricted C++ (README "C++ rules").
+ * Restricted C++ (README "C++ rules"), style level 1 (Release 3): namespace nba2001::wrapper; the
+ * renderer is class Renderer (d3d11_render.inc), with Picture for the sizes; Stopwatch, LineLog,
+ * IniSection and ImportTable come from common/nba2001_runtime.h; CallTimer times our entry points.
+ * The COM objects stay in their C form (level 2 was not chosen): an interface pointer is a "face",
+ * and every method is a plain WINAPI function in a vtable we fill in. extern "C" only at the
+ * generated stubs and the name their assembly calls (dw_unimplemented), the eight exports of
+ * ddraw.def, and DllMain.
  */
 #include "nba2001_cxx.h"
 #define INITGUID
@@ -34,54 +40,36 @@
 #define D3DCOLORVALUE_DEFINED      /* d3d.h has it already */
 #include <d3d11.h>
 #include "nba2001_build.h"
+#include "nba2001_types.h"
+#include "nba2001_runtime.h"
 
-NBA2001_C_BEGIN
-void dw_unimplemented(int f, int s, uint32_t ret);
+extern "C" {
+void dw_unimplemented(int f, int s, uint32_t ret);      /* called by the stubs' assembly */
 #include "ddraw_stubs.inc"
-
-/* ------------------------------------------------------------------------- */
-/* Log                                                                       */
-/* ------------------------------------------------------------------------- */
-static HANDLE g_log = INVALID_HANDLE_VALUE;
-static CRITICAL_SECTION g_cs;
-static LARGE_INTEGER g_qpf, g_qpc0;
-static char g_dir[MAX_PATH], g_ini[MAX_PATH];
-
-static void lg(const char *fmt, ...)
-{
-    char buf[1500];
-    LARGE_INTEGER t;
-    int n;
-    va_list ap;
-    DWORD w;
-    if (g_log == INVALID_HANDLE_VALUE) return;
-    QueryPerformanceCounter(&t);
-    n = _snprintf(buf, 32, "[%9.1f ms] ", (double)(t.QuadPart - g_qpc0.QuadPart) * 1000.0 / (double)g_qpf.QuadPart);
-    va_start(ap, fmt);
-    n += _vsnprintf(buf + n, sizeof buf - n - 3, fmt, ap);
-    va_end(ap);
-    if (n < 0 || n > (int)sizeof buf - 3) n = (int)sizeof buf - 3;
-    buf[n++] = '\r'; buf[n++] = '\n';
-    EnterCriticalSection(&g_cs);
-    WriteFile(g_log, buf, (DWORD)n, &w, NULL);
-    LeaveCriticalSection(&g_cs);
+HRESULT WINAPI DW_DirectDrawCreate(GUID *guid, void **out, IUnknown *outer);
+HRESULT WINAPI DW_DirectDrawCreateEx(GUID *guid, void **out, REFIID iid, IUnknown *outer);
+HRESULT WINAPI DW_DirectDrawEnumerateExA(LPDDENUMCALLBACKEXA cb, LPVOID ctx, DWORD flags);
+HRESULT WINAPI DW_DirectDrawEnumerateA(LPDDENUMCALLBACKA cb, LPVOID ctx);
+HRESULT WINAPI FW_DirectDrawCreate(GUID *guid, void **out, IUnknown *outer);
+HRESULT WINAPI FW_DirectDrawCreateEx(GUID *guid, void **out, REFIID iid, IUnknown *outer);
+HRESULT WINAPI FW_DirectDrawEnumerateExA(LPDDENUMCALLBACKEXA cb, LPVOID ctx, DWORD flags);
+HRESULT WINAPI FW_DirectDrawEnumerateA(LPDDENUMCALLBACKA cb, LPVOID ctx);
 }
+
+namespace nba2001 {
+namespace wrapper {
+
+/* ------------------------------------------------------------------------- */
+/* Time, log, settings                                                       */
+/* ------------------------------------------------------------------------- */
+namespace {
+Stopwatch g_time;
+LineLog g_log;                 /* logs\<session>\ddraw.log */
+IniSection g_settings;         /* nba2001fix.ini, section [ddraw] */
+}
+static char g_dir[MAX_PATH];   /* the game folder, with a trailing backslash */
 
 static volatile LONG g_unimpl[DW_IFACES][DW_MAX_SLOTS];
-
-/* called by a stub: a method the wrapper does not have yet */
-void dw_unimplemented(int f, int s, uint32_t ret)
-{
-    if (InterlockedIncrement(&g_unimpl[f][s]) == 1) {
-        HMODULE m = NULL;
-        char path[MAX_PATH] = "?", *b;
-        if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCSTR)(uintptr_t)ret, &m) && m)
-            GetModuleFileNameA(m, path, sizeof path);
-        b = strrchr(path, '\\');
-        lg("NOT IMPLEMENTED: %s::%s, first called from %s+0x%lx", g_if_name[f], g_m_name[f][s], b ? b + 1 : path,
-           (unsigned long)(ret - (uint32_t)(uintptr_t)m));
-    }
-}
 
 static const char *guid_text(const GUID *g, char *out, int cap)
 {
@@ -139,19 +127,28 @@ enum { T_LOCK, T_UNLOCK, T_FLIP, T_BLT, T_SETDESC, T_CLEAR, T_DRAW, T_N };
 static const char *const g_tm_name[T_N] = { "Lock", "Unlock", "Flip", "Blt", "SetSurfaceDesc", "Clear", "DrawIndexedPrimitive" };
 static double g_tm_ms[T_N], g_tm_max[T_N];
 static LONG g_tm_calls[T_N];
-struct tmr {
-    int i; LARGE_INTEGER t0;
-    tmr(int n) : i(n) { QueryPerformanceCounter(&t0); }
-    ~tmr() {
-        static LARGE_INTEGER f;
-        LARGE_INTEGER t; double ms;
-        if (!f.QuadPart) QueryPerformanceFrequency(&f);
+namespace {
+/* adds the time from here to the end of the scope to entry point n's totals */
+class CallTimer {
+public:
+    explicit CallTimer(int n) : i_(n) { QueryPerformanceCounter(&t0_); }
+    ~CallTimer()
+    {
+        LARGE_INTEGER t;
+        double ms;
         QueryPerformanceCounter(&t);
-        ms = (double)(t.QuadPart - t0.QuadPart) * 1000.0 / (double)f.QuadPart;
-        g_tm_ms[i] += ms; g_tm_calls[i]++;
-        if (ms > g_tm_max[i]) g_tm_max[i] = ms;
+        ms = g_time.ticks_to_ms(t.QuadPart - t0_.QuadPart);
+        g_tm_ms[i_] += ms; g_tm_calls[i_]++;
+        if (ms > g_tm_max[i_]) g_tm_max[i_] = ms;
     }
+    CallTimer(const CallTimer &) = delete;
+    CallTimer &operator=(const CallTimer &) = delete;
+
+private:
+    int i_;
+    LARGE_INTEGER t0_;
 };
+}
 static int is_back(surf *s) { return g_disp.primary && g_disp.primary->back == s; }
 
 #include "d3d11_render.inc"
@@ -249,7 +246,6 @@ static ULONG WINAPI any_AddRef(face *f)
  * DirectDraw objects themselves (a few dozen bytes each, a handful per session) are kept: the real ones
  * count per interface and nothing is gained by guessing at that.
  */
-static void r_forget(surf *s);
 
 static void surf_free(surf *s)
 {
@@ -258,7 +254,7 @@ static void surf_free(surf *s)
         if (s->back) surf_free(s->back);
         if (s->zbuf && InterlockedDecrement(&s->zbuf->ref) <= 0 && !s->zbuf->root) surf_free(s->zbuf);
         if (g_disp.primary == s) g_disp.primary = NULL;
-        r_forget(s);
+        g_renderer.forget(s);
         if (s->srv) ID3D11ShaderResourceView_Release(s->srv);
         if (s->tex) ID3D11Texture2D_Release(s->tex);
         if (s->mem && !s->client) HeapFree(GetProcessHeap(), 0, s->mem);
@@ -306,7 +302,7 @@ static HRESULT WINAPI any_QueryInterface(face *f, REFIID iid, void **out)
         else if (IsEqualGUID(iid, IID_IDirect3D7)) r = &d->f[DDF_D3D7];
         else if (IsEqualGUID(iid, IID_IDirect3D3)) r = &d->f[DDF_D3D3];
     }
-    if (!r) { lg("%s::QueryInterface(%s): no such interface here", g_if_name[f->iface], guid_text(&iid, g, sizeof g)); return E_NOINTERFACE; }
+    if (!r) { g_log.line("%s::QueryInterface(%s): no such interface here", g_if_name[f->iface], guid_text(&iid, g, sizeof g)); return E_NOINTERFACE; }
     any_AddRef(r);
     *out = r;
     return S_OK;
@@ -315,11 +311,11 @@ static HRESULT WINAPI any_QueryInterface(face *f, REFIID iid, void **out)
 /* ------------------------------------------------------------------------- */
 /* IDirectDraw, 2, 4, 7                                                      */
 /* ------------------------------------------------------------------------- */
-#define VIDMEM_BYTES (512u << 20)
+constexpr DWORD kVidMemBytes = 512u << 20;
 
 static HRESULT WINAPI dd_SetCooperativeLevel(face *f, HWND wnd, DWORD flags)
 {
-    lg("%s::SetCooperativeLevel(window 0x%lx, flags 0x%lx)", g_if_name[f->iface], (unsigned long)(uintptr_t)wnd, flags);
+    g_log.line("%s::SetCooperativeLevel(window 0x%lx, flags 0x%lx)", g_if_name[f->iface], (unsigned long)(uintptr_t)wnd, flags);
     if (wnd) g_disp.wnd = wnd;
     return DD_OK;
 }
@@ -332,7 +328,7 @@ static HRESULT WINAPI dd_GetCaps(face *f, DDCAPS *drv, DDCAPS *hel)
     memset(&c, 0, sizeof c);
     c.dwCaps = 0xF5408661; c.dwCaps2 = 0x000A1801;      /* as a current card reports through ddraw */
     c.dwCKeyCaps = 0x00002210; c.dwFXCaps = 0x0003FCE0;
-    c.dwVidMemTotal = c.dwVidMemFree = VIDMEM_BYTES;
+    c.dwVidMemTotal = c.dwVidMemFree = kVidMemBytes;
     c.ddsCaps.dwCaps = c.ddsOldCaps.dwCaps = 0x3C7B63FE;
     c.dwZBufferBitDepths = DDBD_16;
     for (i = 0; i < 2; i++) {
@@ -380,8 +376,8 @@ static HRESULT WINAPI dd7_GetDeviceIdentifier(face *f, DDDEVICEIDENTIFIER2 *out,
 static HRESULT WINAPI dd_GetAvailableVidMem(face *f, DDSCAPS2 *caps, DWORD *total, DWORD *free_)
 {
     (void)f; (void)caps;
-    if (total) *total = VIDMEM_BYTES;
-    if (free_) *free_ = VIDMEM_BYTES;
+    if (total) *total = kVidMemBytes;
+    if (free_) *free_ = kVidMemBytes;
     return DD_OK;
 }
 
@@ -409,7 +405,7 @@ static HRESULT WINAPI dd7_EnumDisplayModes(face *f, DWORD flags, DDSURFACEDESC2 
 static HRESULT WINAPI dd7_SetDisplayMode(face *f, DWORD w, DWORD h, DWORD bpp, DWORD refresh, DWORD flags)
 {
     (void)f; (void)refresh; (void)flags;
-    lg("SetDisplayMode(%lux%lu, %lu bits): accepted (the desktop mode is not changed)", w, h, bpp);
+    g_log.line("SetDisplayMode(%lux%lu, %lu bits): accepted (the desktop mode is not changed)", w, h, bpp);
     g_disp.w = w; g_disp.h = h; g_disp.bpp = bpp == 16 ? 16 : 32;
     return DD_OK;
 }
@@ -440,7 +436,7 @@ static HRESULT WINAPI dd7_CreateSurface(face *f, DDSURFACEDESC2 *d, void **out, 
             s->back->root = s; s->back->ref = 0;
             g_disp.primary = s;
         }
-        lg("CreateSurface: primary %lux%lu, %lu bits%s; surfaces made so far %ld, freed %ld", s->w, s->h, s->bpp,
+        g_log.line("CreateSurface: primary %lux%lu, %lu bits%s; surfaces made so far %ld, freed %ld", s->w, s->h, s->bpp,
            s->back ? ", flipping with one back buffer" : " (no back buffer)", g_surf_made, g_surf_freed);
         *out = &s->f;
         return DD_OK;
@@ -451,7 +447,7 @@ static HRESULT WINAPI dd7_CreateSurface(face *f, DDSURFACEDESC2 *d, void **out, 
         pf_z16(&pf);
         s = surf_new(w, h, DDSCAPS_ZBUFFER | DDSCAPS_VIDEOMEMORY | DDSCAPS_LOCALVIDMEM, 0, &pf);
         if (!s) return DDERR_OUTOFMEMORY;
-        lg("CreateSurface: Z buffer %lux%lu, 16 bits", w, h);
+        g_log.line("CreateSurface: Z buffer %lux%lu, 16 bits", w, h);
         *out = &s->f;
         return DD_OK;
     }
@@ -460,10 +456,10 @@ static HRESULT WINAPI dd7_CreateSurface(face *f, DDSURFACEDESC2 *d, void **out, 
         static LONG n;
         const char *c = (const char *)&pf.dwFourCC;
         if (pf.dwFourCC != MAKEFOURCC('D', 'X', 'T', '1') && pf.dwFourCC != MAKEFOURCC('D', 'X', 'T', '2') && pf.dwFourCC != MAKEFOURCC('D', 'X', 'T', '3')) {
-            lg("CreateSurface: FourCC %c%c%c%c %lux%lu: not a format we offer", c[0], c[1], c[2], c[3], w, h);
+            g_log.line("CreateSurface: FourCC %c%c%c%c %lux%lu: not a format we offer", c[0], c[1], c[2], c[3], w, h);
             return DDERR_UNSUPPORTEDFORMAT;
         }
-        if (InterlockedIncrement(&n) <= 4) lg("CreateSurface: compressed texture %c%c%c%c %lux%lu, caps 0x%lx", c[0], c[1], c[2], c[3], w, h, caps);
+        if (InterlockedIncrement(&n) <= 4) g_log.line("CreateSurface: compressed texture %c%c%c%c %lux%lu, caps 0x%lx", c[0], c[1], c[2], c[3], w, h, caps);
     }
     s = surf_new(w, h, caps | ((caps & DDSCAPS_VIDEOMEMORY) ? DDSCAPS_LOCALVIDMEM : 0), d->ddsCaps.dwCaps2, &pf);
     if (!s) return DDERR_OUTOFMEMORY;
@@ -537,12 +533,12 @@ static HRESULT WINAPI sf_Restore(face *f) { (void)f; return DD_OK; }
 
 static HRESULT WINAPI sf_Lock(face *f, RECT *r, DDSURFACEDESC2 *d, DWORD flags, HANDLE h)
 {
-    tmr tm_(T_LOCK);
+    CallTimer tm_(T_LOCK);
     surf *s = (surf *)f->obj;
     (void)flags; (void)h;
     if (!d) return DDERR_INVALIDPARAMS;
     if (!s->mem) return DDERR_SURFACEBUSY;
-    if (is_back(s) && !(flags & DDLOCK_WRITEONLY)) r_readback(s);
+    if (is_back(s) && !(flags & DDLOCK_WRITEONLY)) g_renderer.readback(s);
     surf_desc(s, d, 1);
     if (r && !s->fourcc) d->lpSurface = s->mem + (size_t)r->top * s->pitch + (size_t)r->left * (s->bpp / 8);
     s->locked++;
@@ -551,35 +547,35 @@ static HRESULT WINAPI sf_Lock(face *f, RECT *r, DDSURFACEDESC2 *d, DWORD flags, 
 
 static HRESULT WINAPI sf_Unlock(face *f, RECT *r)
 {
-    tmr tm_(T_UNLOCK);
+    CallTimer tm_(T_UNLOCK);
     surf *s = (surf *)f->obj;
     (void)r;
     if (s->locked) s->locked--;
     s->dirty = 1;
     if (!s->locked) {
-        if (s->primary) r_show_surface(s);          /* the game wrote to the picture on screen */
-        else if (is_back(s)) r_layer_sync(s);
+        if (s->primary) g_renderer.show_surface(s);          /* the game wrote to the picture on screen */
+        else if (is_back(s)) g_renderer.layer_sync(s);
     }
     return DD_OK;
 }
 
 static HRESULT WINAPI sf_Flip(face *f, face *target, DWORD flags)
 {
-    tmr tm_(T_FLIP);
+    CallTimer tm_(T_FLIP);
     surf *s = (surf *)f->obj;
     BYTE *m;
     (void)target; (void)flags;
     if (!s->back) return DDERR_NOTFLIPPABLE;
     (void)m;
-    r_pace();                                   /* as the original Flip waited for the display */
-    r_present(s->back);
+    g_renderer.pace();                                   /* as the original Flip waited for the display */
+    g_renderer.present(s->back);
     return DD_OK;
 }
 
-/* The game points a system-memory texture at its own pixels (docs/investigations.md 4.3) */
+/* The game points a system-memory texture at its own pixels */
 static HRESULT WINAPI sf_SetSurfaceDesc(face *f, DDSURFACEDESC2 *d, DWORD flags)
 {
-    tmr tm_(T_SETDESC);
+    CallTimer tm_(T_SETDESC);
     surf *s = (surf *)f->obj;
     (void)flags;
     if (!d) return DDERR_INVALIDPARAMS;
@@ -603,14 +599,14 @@ static HRESULT WINAPI sf_SetSurfaceDesc(face *f, DDSURFACEDESC2 *d, DWORD flags)
    twin (same format; nearest-point stretch when the sizes differ) */
 static HRESULT WINAPI sf_Blt(face *f, RECT *dr, face *srcf, RECT *sr, DWORD flags, DDBLTFX *fx)
 {
-    tmr tm_(T_BLT);
+    CallTimer tm_(T_BLT);
     surf *d = (surf *)f->obj, *s = srcf ? (surf *)srcf->obj : NULL;
     LONG dx0 = dr ? dr->left : 0, dy0 = dr ? dr->top : 0, dx1 = dr ? dr->right : (LONG)d->w, dy1 = dr ? dr->bottom : (LONG)d->h;
     LONG x, y, bytes = (LONG)d->bpp / 8;
     if (d->fourcc || (s && s->fourcc)) {            /* compressed textures are copied whole */
         if (!s || !s->mem || !d->mem || s->fourcc != d->fourcc || s->linear != d->linear) {
             static LONG once;
-            if (!InterlockedExchange(&once, 1)) lg("Blt: compressed surfaces that do not match (0x%lx %lu bytes to 0x%lx %lu bytes)", s ? s->fourcc : 0, s ? s->linear : 0, d->fourcc, d->linear);
+            if (!InterlockedExchange(&once, 1)) g_log.line("Blt: compressed surfaces that do not match (0x%lx %lu bytes to 0x%lx %lu bytes)", s ? s->fourcc : 0, s ? s->linear : 0, d->fourcc, d->linear);
             return DDERR_UNSUPPORTED;
         }
         memcpy(d->mem, s->mem, d->linear);
@@ -640,11 +636,11 @@ static HRESULT WINAPI sf_Blt(face *f, RECT *dr, face *srcf, RECT *sr, DWORD flag
         }
     } else {
         static LONG once;
-        if (!InterlockedExchange(&once, 1)) lg("Blt: a case not handled yet (flags 0x%lx, source %s, %lu to %lu bits)", flags, s ? "given" : "none", s ? s->bpp : 0, d->bpp);
+        if (!InterlockedExchange(&once, 1)) g_log.line("Blt: a case not handled yet (flags 0x%lx, source %s, %lu to %lu bits)", flags, s ? "given" : "none", s ? s->bpp : 0, d->bpp);
         return DDERR_UNSUPPORTED;
     }
     d->dirty = 1;
-    if (d->primary) r_show_surface(d); else if (is_back(d)) r_layer_sync(d);
+    if (d->primary) g_renderer.show_surface(d); else if (is_back(d)) g_renderer.layer_sync(d);
     return DD_OK;
 }
 
@@ -727,7 +723,7 @@ static HRESULT WINAPI d3_CreateDevice(face *f, REFCLSID cls, face *target, void 
     face_init(&d->f, IF_Direct3DDevice7, d);
     d->ref = 1;
     d->target = (surf *)target->obj;
-    lg("CreateDevice(%s) on a %lux%lu surface", guid_text(&cls, g, sizeof g), d->target->w, d->target->h);
+    g_log.line("CreateDevice(%s) on a %lux%lu surface", guid_text(&cls, g, sizeof g), d->target->w, d->target->h);
     *out = &d->f;
     return D3D_OK;
 }
@@ -743,7 +739,7 @@ static HRESULT WINAPI dv_EnumTextureFormats(face *f, LPD3DENUMPIXELFORMATSCALLBA
     pf_rgb(&p, 16, 0x7C00, 0x03E0, 0x001F, 0x8000); if (cb(&p, ctx) == D3DENUMRET_CANCEL) return D3D_OK;
     pf_rgb(&p, 16, 0x0F00, 0x00F0, 0x000F, 0xF000); if (cb(&p, ctx) == D3DENUMRET_CANCEL) return D3D_OK;
     pf_rgb(&p, 32, 0xFF0000, 0xFF00, 0xFF, 0xFF000000); if (cb(&p, ctx) == D3DENUMRET_CANCEL) return D3D_OK;
-    if (GetPrivateProfileIntA("ddraw", "CompressedTextures", 1, g_ini)) {      /* DXT1 and DXT3 go to the GPU as they are (BC1, BC2) */
+    if (g_settings.get_int("CompressedTextures", 1)) {      /* DXT1 and DXT3 go to the GPU as they are (BC1, BC2) */
         memset(&p, 0, sizeof p); p.dwSize = sizeof p; p.dwFlags = DDPF_FOURCC;
         p.dwFourCC = MAKEFOURCC('D', 'X', 'T', '1'); if (cb(&p, ctx) == D3DENUMRET_CANCEL) return D3D_OK;
         p.dwFourCC = MAKEFOURCC('D', 'X', 'T', '3'); cb(&p, ctx);
@@ -759,14 +755,14 @@ static HRESULT WINAPI dv_SetViewport(face *f, D3DVIEWPORT7 *v)
 {
     if (!v) return DDERR_INVALIDPARAMS;
     ((devobj *)f->obj)->vp = *v;
-    r_clip((int)v->dwX, (int)v->dwY, (int)v->dwWidth, (int)v->dwHeight);   /* nothing is drawn outside it */
+    g_renderer.clip((int)v->dwX, (int)v->dwY, (int)v->dwWidth, (int)v->dwHeight);   /* nothing is drawn outside it */
     return D3D_OK;
 }
 static HRESULT WINAPI dv_ValidateDevice(face *f, DWORD *passes) { (void)f; if (passes) *passes = 1; return D3D_OK; }
 
 static HRESULT WINAPI dv_Clear(face *f, DWORD count, D3DRECT *rects, DWORD flags, D3DCOLOR color, D3DVALUE z, DWORD stencil)
 {
-    tmr tm_(T_CLEAR);
+    CallTimer tm_(T_CLEAR);
     surf *s = ((devobj *)f->obj)->target;
     (void)count; (void)rects; (void)stencil;
     if (!is_back(s)) return D3D_OK;                      /* a device whose surface has gone */
@@ -781,18 +777,18 @@ static HRESULT WINAPI dv_Clear(face *f, DWORD count, D3DRECT *rects, DWORD flags
         }
         if (s->shadow) memcpy(s->shadow, s->mem, (size_t)s->pitch * s->h);
     }
-    r_clear(s, flags, color, z);
-    if (flags & D3DCLEAR_TARGET) g_rt_changed = 0;        /* memory and render target agree again */
+    g_renderer.clear(s, flags, color, z);
+    if (flags & D3DCLEAR_TARGET) g_renderer.rt_changed_ = 0;        /* memory and render target agree again */
     return D3D_OK;
 }
 
 static HRESULT WINAPI dv_SetRenderState(face *f, DWORD state, DWORD value)
 {
     (void)f;
-    if (state < 256 && g_st.rs[state] != value) {
-        g_st.rs[state] = value;
-        if (state == D3DRENDERSTATE_ALPHABLENDENABLE || state == D3DRENDERSTATE_SRCBLEND || state == D3DRENDERSTATE_DESTBLEND) g_st.blend_dirty = 1;
-        if (state == D3DRENDERSTATE_ZENABLE || state == D3DRENDERSTATE_ZWRITEENABLE || state == D3DRENDERSTATE_ZFUNC) g_st.depth_dirty = 1;
+    if (state < 256 && g_renderer.st_.rs[state] != value) {
+        g_renderer.st_.rs[state] = value;
+        if (state == D3DRENDERSTATE_ALPHABLENDENABLE || state == D3DRENDERSTATE_SRCBLEND || state == D3DRENDERSTATE_DESTBLEND) g_renderer.st_.blend_dirty = 1;
+        if (state == D3DRENDERSTATE_ZENABLE || state == D3DRENDERSTATE_ZWRITEENABLE || state == D3DRENDERSTATE_ZFUNC) g_renderer.st_.depth_dirty = 1;
     }
     return D3D_OK;
 }
@@ -801,9 +797,9 @@ static HRESULT WINAPI dv_SetTextureStageState(face *f, DWORD stage, DWORD type, 
 {
     (void)f;
     if (stage < 8 && type < 32) {
-        if (type == D3DTSS_ADDRESS) { g_st.tss[stage][D3DTSS_ADDRESSU] = g_st.tss[stage][D3DTSS_ADDRESSV] = value; g_st.samp_dirty = 1; }
-        if (g_st.tss[stage][type] != value && stage == 0 && (type == D3DTSS_ADDRESSU || type == D3DTSS_ADDRESSV || type == D3DTSS_MAGFILTER || type == D3DTSS_MINFILTER)) g_st.samp_dirty = 1;
-        g_st.tss[stage][type] = value;
+        if (type == D3DTSS_ADDRESS) { g_renderer.st_.tss[stage][D3DTSS_ADDRESSU] = g_renderer.st_.tss[stage][D3DTSS_ADDRESSV] = value; g_renderer.st_.samp_dirty = 1; }
+        if (g_renderer.st_.tss[stage][type] != value && stage == 0 && (type == D3DTSS_ADDRESSU || type == D3DTSS_ADDRESSV || type == D3DTSS_MAGFILTER || type == D3DTSS_MINFILTER)) g_renderer.st_.samp_dirty = 1;
+        g_renderer.st_.tss[stage][type] = value;
     }
     return D3D_OK;
 }
@@ -811,21 +807,21 @@ static HRESULT WINAPI dv_SetTextureStageState(face *f, DWORD stage, DWORD type, 
 static HRESULT WINAPI dv_SetTexture(face *f, DWORD stage, face *tex)
 {
     (void)f;
-    if (stage < 8) g_st.tex[stage] = tex ? (surf *)tex->obj : NULL;
+    if (stage < 8) g_renderer.st_.tex[stage] = tex ? (surf *)tex->obj : NULL;
     return D3D_OK;
 }
 
 static HRESULT WINAPI dv_DrawIndexedPrimitive(face *f, DWORD type, DWORD fvf, void *verts, DWORD nverts, WORD *idx, DWORD nidx, DWORD flags)
 {
-    tmr tm_(T_DRAW);
+    CallTimer tm_(T_DRAW);
     (void)flags;
     if (type != D3DPT_TRIANGLELIST || fvf != 0x1C4 || !verts || !idx) {
         static LONG once;
-        if (!InterlockedExchange(&once, 1)) lg("DrawIndexedPrimitive: shape not handled yet (type %lu, FVF 0x%lx)", type, fvf);
+        if (!InterlockedExchange(&once, 1)) g_log.line("DrawIndexedPrimitive: shape not handled yet (type %lu, FVF 0x%lx)", type, fvf);
         return D3D_OK;
     }
     if (!is_back(((devobj *)f->obj)->target)) return D3D_OK;
-    r_draw(((devobj *)f->obj)->target, verts, nverts, idx, nidx);
+    g_renderer.draw(((devobj *)f->obj)->target, verts, nverts, idx, nidx);
     return D3D_OK;
 }
 
@@ -896,9 +892,31 @@ static void vt_build(void)
     }
 }
 
+}  /* namespace wrapper */
+}  /* namespace nba2001 */
+
+using namespace nba2001::wrapper;
+
+/* called by a stub: a method the wrapper does not have yet */
+void dw_unimplemented(int f, int s, uint32_t ret)
+{
+    if (InterlockedIncrement(&g_unimpl[f][s]) == 1) {
+        HMODULE m = NULL;
+        char path[MAX_PATH] = "?", *b;
+        if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCSTR)(uintptr_t)ret, &m) && m)
+            GetModuleFileNameA(m, path, sizeof path);
+        b = strrchr(path, '\\');
+        g_log.line("NOT IMPLEMENTED: %s::%s, first called from %s+0x%lx", g_if_name[f], g_m_name[f][s], b ? b + 1 : path,
+           (unsigned long)(ret - (uint32_t)(uintptr_t)m));
+    }
+}
+
+
 /* ------------------------------------------------------------------------- */
 /* Exports                                                                   */
 /* ------------------------------------------------------------------------- */
+namespace nba2001 {
+namespace wrapper {
 static ddobj *dd_new(void)
 {
     static const int ifs[DDF_COUNT] = { IF_DirectDraw, IF_DirectDraw2, IF_DirectDraw4, IF_DirectDraw7, IF_Direct3D3, IF_Direct3D7 };
@@ -908,6 +926,8 @@ static ddobj *dd_new(void)
     for (i = 0; i < DDF_COUNT; i++) face_init(&d->f[i], ifs[i], d);
     d->ref = 1;
     return d;
+}
+}
 }
 
 HRESULT WINAPI DW_DirectDrawCreate(GUID *guid, void **out, IUnknown *outer)
@@ -947,6 +967,8 @@ HRESULT WINAPI DW_DirectDrawEnumerateA(LPDDENUMCALLBACKA cb, LPVOID ctx)
     return DD_OK;
 }
 
+namespace nba2001 {
+namespace wrapper {
 /*
  * The standard entry points. Debug build with [ddraw] CallLog=1: they go through ddrawlog.dll (ddraw_log, the
  * DirectX 7 call logger of the Release 2 spikes), which logs every call dx7z.dll makes and passes it on to
@@ -959,17 +981,19 @@ static FARPROC calllog(const char *name)
     static HMODULE mod;
     if (!state) {
         state = -1;
-        if (NBA2001_DEBUG && GetPrivateProfileIntA("ddraw", "CallLog", 0, g_ini)) {
+        if (NBA2001_DEBUG && g_settings.get_int("CallLog", 0)) {
             char path[MAX_PATH];
             _snprintf(path, sizeof path, "%sddraw.dll", g_dir);
             SetEnvironmentVariableA("NBA2001_DDRAW_REAL", path);          /* the logger's "real" ddraw is this one */
             _snprintf(path, sizeof path, "%sddrawlog.dll", g_dir);
             mod = LoadLibraryA(path);
-            lg("CallLog=1: %s %s", path, mod ? "loaded" : "could not be loaded; calls are not logged");
+            g_log.line("CallLog=1: %s %s", path, mod ? "loaded" : "could not be loaded; calls are not logged");
             if (mod) state = 1;
         }
     }
     return state == 1 ? GetProcAddress(mod, name) : NULL;
+}
+}
 }
 
 HRESULT WINAPI FW_DirectDrawCreate(GUID *guid, void **out, IUnknown *outer)
@@ -996,29 +1020,27 @@ HRESULT WINAPI FW_DirectDrawEnumerateA(LPDDENUMCALLBACKA cb, LPVOID ctx)
     return p ? ((HRESULT (WINAPI *)(LPDDENUMCALLBACKA, LPVOID))p)(cb, ctx) : DW_DirectDrawEnumerateA(cb, ctx);
 }
 
-BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
+extern "C" BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
 {
     (void)reserved;
     if (reason == DLL_PROCESS_ATTACH) {
         char path[MAX_PATH], *s;
         DisableThreadLibraryCalls(inst);
-        QueryPerformanceFrequency(&g_qpf);
-        QueryPerformanceCounter(&g_qpc0);
-        InitializeCriticalSection(&g_cs);
+        g_time.init();
+        g_log.init(&g_time, 1500);
         GetModuleFileNameA(NULL, g_dir, sizeof g_dir);
         s = strrchr(g_dir, '\\');
         if (s) s[1] = 0;
-        _snprintf(g_ini, sizeof g_ini, "%snba2001fix.ini", g_dir);
-        if (GetPrivateProfileIntA("ddraw", "Log", NBA2001_LOG_DEFAULT, g_ini)) {
+        g_settings.init(g_dir, "ddraw");
+        if (g_settings.get_int("Log", NBA2001_LOG_DEFAULT)) {
             nba2001_log_path(g_dir, "ddraw.log", path, sizeof path);
-            g_log = CreateFileA(path, GENERIC_WRITE, FILE_SHARE_READ, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+            g_log.open(path);
         }
         vt_build();
-        lg("ultnbalive2001 ddraw %s %s (DirectDraw 7 and Direct3D 7 on Direct3D 11, stage B)", NBA2001_VERSION_LINE, NBA2001_BUILD_NAME);
+        g_log.line("ultnbalive2001 ddraw %s %s (DirectDraw 7 and Direct3D 7 on Direct3D 11, stage B)", NBA2001_VERSION_LINE, NBA2001_BUILD_NAME);
     } else if (reason == DLL_PROCESS_DETACH) {
-        lg("frames shown: %ld; draw calls: %ld; 2D layer uploads: %ld; read-backs: %ld; compressed texture uploads: %ld", (long)g_disp.frames, (long)g_draws, (long)g_layer_uploads, (long)g_readbacks, (long)g_dxt_textures);
+        g_log.line("frames shown: %ld; draw calls: %ld; 2D layer uploads: %ld; read-backs: %ld; compressed texture uploads: %ld", (long)g_disp.frames, (long)g_renderer.draws_, (long)g_renderer.layer_uploads_, (long)g_renderer.readbacks_, (long)g_renderer.dxt_textures_);
     }
     return TRUE;
 }
 
-NBA2001_C_END

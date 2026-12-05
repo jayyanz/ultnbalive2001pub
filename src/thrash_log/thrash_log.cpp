@@ -26,9 +26,10 @@
  * NBA2001_THRASH_FIRST: detailed calls per function (default 40; 0 = setup calls only).
  * The log is logs\thrash_log.txt in the game folder.
  *
- * C++ in the restricted subset (README "C++ rules"); its own code sits in
- * NBA2001_C_BEGIN / NBA2001_C_END so the exports and the names the asm thunks use
- * (g_real and the log entry points) keep their C names.
+ * C++ in the restricted subset (README "C++ rules"), style level 1 (Release 3): namespace
+ * nba2001::thrashlog, class CallLog; the log file is common/nba2001_log.h.
+ * extern "C" only where a name is used from outside: the generated thunks (the exports) and
+ * the three names their assembly calls (g_real, tl_enter, tl_leave), and DllMain.
  */
 #include "nba2001_cxx.h"
 #define WIN32_LEAN_AND_MEAN
@@ -39,60 +40,37 @@
 #include <string.h>
 #include <stdlib.h>
 #include "nba2001_build.h"
+#include "nba2001_types.h"
+#include "nba2001_log.h"
 
-NBA2001_C_BEGIN
-#include "thrash_thunks.inc"
+extern "C" {
+#include "thrash_thunks.inc"         /* the 45 exports, g_fn_name and g_fn_argbytes */
 void *g_real[THRASH_FN_COUNT];       /* read by the thunks */
-
-static HMODULE g_real_mod;
-static HANDLE g_log = INVALID_HANDLE_VALUE;
-static CRITICAL_SECTION g_cs;
-static char g_buf[1 << 16];
-static int g_buf_n;
-static LARGE_INTEGER g_qpf, g_qpc0;
-static DWORD g_tls = TLS_OUT_OF_INDEXES;
-static int g_first = 40, g_times_only;
-static volatile LONG g_count[THRASH_FN_COUNT], g_sec_count[THRASH_FN_COUNT];
-static int g_always[THRASH_FN_COUNT], g_limit[THRASH_FN_COUNT];
-static int g_pageflip = -1;
-static double g_pf_last, g_pf_min = 1e9, g_pf_max, g_pf_sum;
-static long g_pf_n;
-static volatile LONG g_stop;
-static HANDLE g_ticker;
-
-static double now_ms(void)
-{
-    LARGE_INTEGER t;
-    QueryPerformanceCounter(&t);
-    return (double)(t.QuadPart - g_qpc0.QuadPart) * 1000.0 / (double)g_qpf.QuadPart;
+void tl_enter(int i, uint32_t *stack);
+uint32_t tl_leave(int i, uint32_t result);
 }
 
-static void flush_locked(void)
+namespace nba2001 {
+namespace thrashlog {
+
+constexpr int kFnCount = THRASH_FN_COUNT;
+constexpr int kMaxDepth = 32;        /* nested driver calls per thread */
+
+/* functions logged on every call (set-up), and those with five times the detailed limit */
+constexpr const char *kAlways[] = {
+    "THRASH_about", "THRASH_init", "THRASH_is", "THRASH_restore", "THRASH_selectdisplay", "THRASH_setvideomode",
+    "THRASH_window", "THRASH_clip", "THRASH_createwindow", "THRASH_destroywindow", "THRASH_getstate", "THRASH_treset" };
+constexpr const char *kEveryFrame[] = { "THRASH_window", "THRASH_clip", "THRASH_getstate" };   /* not in "times" mode */
+constexpr const char *kLongLimit[] = { "THRASH_lockwindow", "THRASH_unlockwindow", "THRASH_readrect", "THRASH_writerect" };
+
+template <int N> static bool one_of(const char *name, const char *const (&list)[N])
 {
-    DWORD w;
-    if (g_buf_n && g_log != INVALID_HANDLE_VALUE) WriteFile(g_log, g_buf, (DWORD)g_buf_n, &w, NULL);
-    g_buf_n = 0;
+    for (const char *n : list) if (!strcmp(name, n)) return true;
+    return false;
 }
 
-static void log_line(const char *fmt, ...)
-{
-    char line[1024];
-    int n;
-    va_list ap;
-    if (g_log == INVALID_HANDLE_VALUE) return;
-    n = _snprintf(line, 32, "[%10.1f] ", now_ms());
-    va_start(ap, fmt);
-    n += _vsnprintf(line + n, sizeof line - n - 3, fmt, ap);
-    va_end(ap);
-    if (n < 0 || n > (int)sizeof line - 3) n = (int)sizeof line - 3;
-    line[n++] = '\r';
-    line[n++] = '\n';
-    EnterCriticalSection(&g_cs);
-    if (g_buf_n + n > (int)sizeof g_buf) flush_locked();
-    memcpy(g_buf + g_buf_n, line, n);
-    g_buf_n += n;
-    LeaveCriticalSection(&g_cs);
-}
+/* our buffer for the log file: at namespace scope so it stays out of the file */
+static char g_log_buf[1 << 16];
 
 /* "EXE!0x004a1234" for the game exe, "name.dll+0x1234" for other modules */
 static void where(uint32_t a, char *out, int cap)
@@ -110,152 +88,43 @@ static void where(uint32_t a, char *out, int cap)
     _snprintf(out, cap, "%s+0x%lx", b ? b + 1 : path, (unsigned long)(a - (uint32_t)(uintptr_t)m));
 }
 
-/* per-thread stack of the game's return addresses while the real driver runs */
-typedef struct { int depth; uint32_t ret[32]; char logged[32]; double t0[32]; } tstack;
-static double g_sec_ms[THRASH_FN_COUNT], g_sec_max[THRASH_FN_COUNT];   /* time inside the driver, per function */
-
-static tstack *ts_get(void)
-{
-    tstack *t = (tstack *)TlsGetValue(g_tls);
-    if (!t) {
-        t = (tstack *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof *t);
-        TlsSetValue(g_tls, t);
-    }
-    return t;
-}
-
+/* a function's name without the leading underscore and the @bytes */
 static void name_of(int i, char *out, int cap)
 {
-    const char *n = g_fn_name[i] + 1;     /* skip the leading underscore */
+    const char *n = g_fn_name[i] + 1;
     int k = 0;
     while (n[k] && n[k] != '@' && k < cap - 1) { out[k] = n[k]; k++; }
     out[k] = 0;
 }
 
-/* called by every thunk before the real call; stack[0] = return address, stack[1..] = args */
-void tl_enter(int i, uint32_t *stack)
-{
-    tstack *t = ts_get();
-    LONG c = InterlockedIncrement(&g_count[i]);
-    int logit;
-    InterlockedIncrement(&g_sec_count[i]);
-    if (i == g_pageflip) {
-        double now = now_ms();
-        if (g_pf_last > 0) {
-            double d = now - g_pf_last;
-            if (d < g_pf_min) g_pf_min = d;
-            if (d > g_pf_max) g_pf_max = d;
-            g_pf_sum += d;
-            g_pf_n++;
-        }
-        g_pf_last = now;
-    }
-    logit = g_always[i] || c <= g_limit[i];
-    if (logit) {
-        char nm[40], at[96], args[200];
-        int k, n = 0, na = g_fn_argbytes[i] / 4;
-        name_of(i, nm, sizeof nm);
-        where(stack[0], at, sizeof at);
-        args[0] = 0;
-        for (k = 0; k < na && n < (int)sizeof args - 24; k++) {
-            uint32_t v = stack[1 + k];
-            n += _snprintf(args + n, sizeof args - n, v < 0x10000 ? "%s%lu" : "%s0x%08lx", k ? ", " : "", (unsigned long)v);
-        }
-        log_line("%-20s #%-5ld (%s)  from %s  tid %lu", nm, (long)c, args, at, GetCurrentThreadId());
-    }
-    if (t && t->depth < 32) {
-        t->ret[t->depth] = stack[0];
-        t->logged[t->depth] = (char)logit;
-        t->t0[t->depth] = now_ms();                      /* last, so that our own logging is not counted */
-    }
-    if (t) t->depth++;
-}
-
-/* called by every thunk after the real call; returns the game's return address */
-uint32_t tl_leave(int i, uint32_t result)
-{
-    tstack *t = ts_get();
-    uint32_t ret = 0;
-    int logged = 0;
-    if (t && t->depth > 0) {
-        t->depth--;
-        if (t->depth < 32) {
-            double d = now_ms() - t->t0[t->depth];
-            ret = t->ret[t->depth]; logged = t->logged[t->depth];
-            g_sec_ms[i] += d;
-            if (d > g_sec_max[i]) g_sec_max[i] = d;
-        }
-    }
-    if (logged && g_fn_argbytes[i] >= 0) {
-        char nm[40];
-        name_of(i, nm, sizeof nm);
-        log_line("%-20s   -> 0x%08lx (%ld)", nm, (unsigned long)result, (long)result);
-    }
-    if (!ret) {   /* deeper than 32 nested calls: cannot happen with this driver */
-        log_line("FATAL: return address lost in %s", g_fn_name[i]);
-        EnterCriticalSection(&g_cs); flush_locked(); LeaveCriticalSection(&g_cs);
-        ExitProcess(3);
-    }
-    return ret;
-}
-
-static DWORD WINAPI ticker(LPVOID arg)
-{
-    (void)arg;
-    while (!g_stop) {
-        int i, n = 0, any = 0;
-        char line[1400];
-        Sleep(1000);
-        n = _snprintf(line, sizeof line, "TICK");
-        for (i = 0; i < THRASH_FN_COUNT; i++) {
-            LONG c = InterlockedExchange(&g_sec_count[i], 0);
-            if (c && n < (int)sizeof line - 48) {
-                char nm[40];
-                name_of(i, nm, sizeof nm);
-                /* name=calls, and where the time is worth showing: /ms in the driver in this second/longest call */
-                if (g_sec_ms[i] >= 0.5) n += _snprintf(line + n, sizeof line - n, " %s=%ld/%.0fms/%.1f", nm + 7, (long)c, g_sec_ms[i], g_sec_max[i]);
-                else n += _snprintf(line + n, sizeof line - n, " %s=%ld", nm + 7, (long)c);   /* without "THRASH_" */
-                g_sec_ms[i] = 0; g_sec_max[i] = 0;
-                any = 1;
-            }
-        }
-        if (g_pf_n && n < (int)sizeof line - 80) {
-            n += _snprintf(line + n, sizeof line - n, "  | pageflip ms %.1f %.1f %.1f", g_pf_min, g_pf_sum / g_pf_n, g_pf_max);
-            g_pf_min = 1e9; g_pf_max = 0; g_pf_sum = 0; g_pf_n = 0;
-        }
-        if (any) log_line("%s", line);
-        EnterCriticalSection(&g_cs);
-        flush_locked();
-        LeaveCriticalSection(&g_cs);
-    }
-    return 0;
-}
-
-static void start(HINSTANCE self)
-{
-    char dir[MAX_PATH], ini[MAX_PATH], real[MAX_PATH], name[64], path[MAX_PATH], *s;
-    int i, missing = 0;
-    QueryPerformanceFrequency(&g_qpf);
-    QueryPerformanceCounter(&g_qpc0);
-    InitializeCriticalSection(&g_cs);
-    g_tls = TlsAlloc();
-    GetModuleFileNameA(NULL, dir, sizeof dir);           /* game folder */
-    s = strrchr(dir, '\\');
-    if (s) s[1] = 0;
+/*
+ * The call log. One global object, all zero until start() (no constructor: nothing here may
+ * depend on the C runtime having run constructors before DllMain).
+ */
+class CallLog {
+public:
+    void start(HINSTANCE self)
     {
-        char me[MAX_PATH], env[64], *b;
+        char dir[MAX_PATH], real[MAX_PATH], name[64], path[MAX_PATH], me[MAX_PATH], env[64], *s, *b;
         const char *base;
+        int i, missing = 0;
+        log_.init(g_log_buf, sizeof g_log_buf, 1024);
+        tls_ = TlsAlloc();
+        first_ = 40; pageflip_ = -1; pf_min_ = 1e9;
+        GetModuleFileNameA(NULL, dir, sizeof dir);           /* game folder */
+        s = strrchr(dir, '\\');
+        if (s) s[1] = 0;
         _snprintf(path, sizeof path, "%slogs", dir);
         CreateDirectoryA(path, NULL);
         _snprintf(path, sizeof path, "%slogs\\thrash_log.txt", dir);
-        g_log = CreateFileA(path, GENERIC_WRITE, FILE_SHARE_READ, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-        if (GetEnvironmentVariableA("NBA2001_THRASH_FIRST", env, sizeof env)) g_first = atoi(env);
+        log_.open(path);
+        if (GetEnvironmentVariableA("NBA2001_THRASH_FIRST", env, sizeof env)) first_ = atoi(env);
         /* "times": only the per-second TICK lines and the set-up calls made once; nothing per frame.
            (window, clip and getstate are called every frame: logged in full they made a 600 MB file in half an hour.) */
-        if (GetEnvironmentVariableA("NBA2001_THRASH_MODE", env, sizeof env) && !strcmp(env, "times")) { g_times_only = 1; g_first = 0; }
+        if (GetEnvironmentVariableA("NBA2001_THRASH_MODE", env, sizeof env) && !strcmp(env, "times")) { times_only_ = true; first_ = 0; }
         {   /* never unloaded: the game frees the driver at exit while our ticker thread may still be running */
-            HMODULE self;
-            GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_PIN | GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, (LPCSTR)(uintptr_t)tl_enter, &self);
+            HMODULE pin;
+            GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_PIN | GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, (LPCSTR)(uintptr_t)tl_enter, &pin);
         }
         GetModuleFileNameA(self, me, sizeof me);
         b = strrchr(me, '\\');
@@ -263,75 +132,195 @@ static void start(HINSTANCE self)
         if (!GetEnvironmentVariableA("NBA2001_THRASH_REAL", name, sizeof name))
             _snprintf(name, sizeof name, "%s", lstrcmpiA(base, "dx7z.dll") ? "dx7z.dll" : "dx7zreal.dll");
         _snprintf(real, sizeof real, "%s%s", dir, name);
-        (void)ini;
-    }
-    log_line("thrash_log %s (THRASH call log), game folder %s", NBA2001_VERSION_LINE, dir);
-    {
-        char me[MAX_PATH];
-        GetModuleFileNameA(self, me, sizeof me);
-        log_line("this proxy: %s; command line: %s", me, GetCommandLineA());
-    }
-    for (i = 0; i < THRASH_FN_COUNT; i++) {
-        char nm[40];
-        name_of(i, nm, sizeof nm);
-        g_always[i] = !strcmp(nm, "THRASH_about") || !strcmp(nm, "THRASH_init") || !strcmp(nm, "THRASH_is") ||
-                      !strcmp(nm, "THRASH_restore") || !strcmp(nm, "THRASH_selectdisplay") ||
-                      !strcmp(nm, "THRASH_setvideomode") || !strcmp(nm, "THRASH_window") || !strcmp(nm, "THRASH_clip") ||
-                      !strcmp(nm, "THRASH_createwindow") || !strcmp(nm, "THRASH_destroywindow") ||
-                      !strcmp(nm, "THRASH_getstate") || !strcmp(nm, "THRASH_treset");
-        if (g_times_only && (!strcmp(nm, "THRASH_window") || !strcmp(nm, "THRASH_clip") || !strcmp(nm, "THRASH_getstate"))) g_always[i] = 0;
-        g_limit[i] = (!strcmp(nm, "THRASH_lockwindow") || !strcmp(nm, "THRASH_unlockwindow") ||
-                      !strcmp(nm, "THRASH_readrect") || !strcmp(nm, "THRASH_writerect")) ? g_first * 5 : g_first;
-        if (!strcmp(nm, "THRASH_pageflip")) g_pageflip = i;
-    }
-    g_real_mod = LoadLibraryA(real);
-    if (!g_real_mod) {
-        log_line("FATAL: could not load the real driver %s (error %lu)", real, GetLastError());
-        EnterCriticalSection(&g_cs); flush_locked(); LeaveCriticalSection(&g_cs);
-        MessageBoxA(NULL, "thrash_log could not load the real THRASH driver (dx7z.dll).\n"
-                          "See logs\\thrash_log.txt.", "NBA Live 2001 thrash_log", MB_ICONERROR);
-        ExitProcess(2);
-    }
-    log_line("real driver: %s loaded at 0x%08lx", real, (unsigned long)(uintptr_t)g_real_mod);
-    for (i = 0; i < THRASH_FN_COUNT; i++) {
-        g_real[i] = (void *)GetProcAddress(g_real_mod, g_fn_name[i]);
-        if (!g_real[i]) { log_line("WARNING: real driver has no %s", g_fn_name[i]); missing++; }
-    }
-    log_line("%d of %d functions found in the real driver", THRASH_FN_COUNT - missing, THRASH_FN_COUNT);
-    EnterCriticalSection(&g_cs); flush_locked(); LeaveCriticalSection(&g_cs);
-    g_ticker = CreateThread(NULL, 0, ticker, NULL, 0, NULL);
-}
-
-static void stop(void)
-{
-    int i;
-    char line[1600];
-    int n = _snprintf(line, sizeof line, "call counts at exit:");
-    g_stop = 1;
-    for (i = 0; i < THRASH_FN_COUNT; i++)
-        if (g_count[i] && n < (int)sizeof line - 48) {
+        log_.line("thrash_log %s (THRASH call log), game folder %s", NBA2001_VERSION_LINE, dir);
+        log_.line("this proxy: %s; command line: %s", me, GetCommandLineA());
+        for (i = 0; i < kFnCount; i++) {
             char nm[40];
             name_of(i, nm, sizeof nm);
-            n += _snprintf(line + n, sizeof line - n, " %s=%ld", nm + 7, (long)g_count[i]);
+            always_[i] = one_of(nm, kAlways) && !(times_only_ && one_of(nm, kEveryFrame));
+            limit_[i] = one_of(nm, kLongLimit) ? first_ * 5 : first_;
+            if (!strcmp(nm, "THRASH_pageflip")) pageflip_ = i;
         }
-    log_line("%s", line);
-    EnterCriticalSection(&g_cs);
-    flush_locked();
-    if (g_log != INVALID_HANDLE_VALUE) CloseHandle(g_log);
-    g_log = INVALID_HANDLE_VALUE;
-    LeaveCriticalSection(&g_cs);
-}
+        real_mod_ = LoadLibraryA(real);
+        if (!real_mod_) {
+            log_.line("FATAL: could not load the real driver %s (error %lu)", real, GetLastError());
+            log_.flush();
+            MessageBoxA(NULL, "thrash_log could not load the real THRASH driver (dx7z.dll).\n"
+                              "See logs\\thrash_log.txt.", "NBA Live 2001 thrash_log", MB_ICONERROR);
+            ExitProcess(2);
+        }
+        log_.line("real driver: %s loaded at 0x%08lx", real, (unsigned long)(uintptr_t)real_mod_);
+        for (i = 0; i < kFnCount; i++) {
+            g_real[i] = (void *)GetProcAddress(real_mod_, g_fn_name[i]);
+            if (!g_real[i]) { log_.line("WARNING: real driver has no %s", g_fn_name[i]); missing++; }
+        }
+        log_.line("%d of %d functions found in the real driver", kFnCount - missing, kFnCount);
+        log_.flush();
+        ticker_ = CreateThread(NULL, 0, ticker_thread, this, 0, NULL);
+    }
 
-BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
+    void stop()
+    {
+        int i;
+        char line[1600];
+        int n = _snprintf(line, sizeof line, "call counts at exit:");
+        stop_ = 1;
+        for (i = 0; i < kFnCount; i++)
+            if (count_[i] && n < (int)sizeof line - 48) {
+                char nm[40];
+                name_of(i, nm, sizeof nm);
+                n += _snprintf(line + n, sizeof line - n, " %s=%ld", nm + 7, (long)count_[i]);
+            }
+        log_.line("%s", line);
+        log_.close();
+    }
+
+    /* before the real call; stack[0] = return address, stack[1..] = args */
+    void enter(int i, uint32_t *stack)
+    {
+        ThreadStack *t = thread_stack();
+        LONG c = InterlockedIncrement(&count_[i]);
+        bool logit;
+        InterlockedIncrement(&sec_count_[i]);
+        if (i == pageflip_) {
+            double now = log_.now_ms();
+            if (pf_last_ > 0) {
+                double d = now - pf_last_;
+                if (d < pf_min_) pf_min_ = d;
+                if (d > pf_max_) pf_max_ = d;
+                pf_sum_ += d;
+                pf_n_++;
+            }
+            pf_last_ = now;
+        }
+        logit = always_[i] || c <= limit_[i];
+        if (logit) {
+            char nm[40], at[96], args[200];
+            int k, n = 0, na = g_fn_argbytes[i] / 4;
+            name_of(i, nm, sizeof nm);
+            where(stack[0], at, sizeof at);
+            args[0] = 0;
+            for (k = 0; k < na && n < (int)sizeof args - 24; k++) {
+                uint32_t v = stack[1 + k];
+                n += _snprintf(args + n, sizeof args - n, v < 0x10000 ? "%s%lu" : "%s0x%08lx", k ? ", " : "", (unsigned long)v);
+            }
+            log_.line("%-20s #%-5ld (%s)  from %s  tid %lu", nm, (long)c, args, at, GetCurrentThreadId());
+        }
+        if (t && t->depth < kMaxDepth) {
+            t->ret[t->depth] = stack[0];
+            t->logged[t->depth] = (char)logit;
+            t->t0[t->depth] = log_.now_ms();                 /* last, so that our own logging is not counted */
+        }
+        if (t) t->depth++;
+    }
+
+    /* after the real call; returns the game's return address */
+    uint32_t leave(int i, uint32_t result)
+    {
+        ThreadStack *t = thread_stack();
+        uint32_t ret = 0;
+        bool logged = false;
+        if (t && t->depth > 0) {
+            t->depth--;
+            if (t->depth < kMaxDepth) {
+                double d = log_.now_ms() - t->t0[t->depth];
+                ret = t->ret[t->depth]; logged = t->logged[t->depth] != 0;
+                sec_ms_[i] += d;
+                if (d > sec_max_[i]) sec_max_[i] = d;
+            }
+        }
+        if (logged && g_fn_argbytes[i] >= 0) {
+            char nm[40];
+            name_of(i, nm, sizeof nm);
+            log_.line("%-20s   -> 0x%08lx (%ld)", nm, (unsigned long)result, (long)result);
+        }
+        if (!ret) {   /* deeper than 32 nested calls: cannot happen with this driver */
+            log_.line("FATAL: return address lost in %s", g_fn_name[i]);
+            log_.flush();
+            ExitProcess(3);
+        }
+        return ret;
+    }
+
+private:
+    /* per-thread stack of the game's return addresses while the real driver runs */
+    struct ThreadStack { int depth; uint32_t ret[kMaxDepth]; char logged[kMaxDepth]; double t0[kMaxDepth]; };
+
+    ThreadStack *thread_stack()
+    {
+        ThreadStack *t = (ThreadStack *)TlsGetValue(tls_);
+        if (!t) {
+            t = (ThreadStack *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof *t);
+            TlsSetValue(tls_, t);
+        }
+        return t;
+    }
+
+    static DWORD WINAPI ticker_thread(LPVOID self) { ((CallLog *)self)->ticker(); return 0; }
+
+    /* one TICK line for every second with calls in it */
+    void ticker()
+    {
+        while (!stop_) {
+            int i, n = 0;
+            bool any = false;
+            char line[1400];
+            Sleep(1000);
+            n = _snprintf(line, sizeof line, "TICK");
+            for (i = 0; i < kFnCount; i++) {
+                LONG c = InterlockedExchange(&sec_count_[i], 0);
+                if (c && n < (int)sizeof line - 48) {
+                    char nm[40];
+                    name_of(i, nm, sizeof nm);
+                    /* name=calls, and where the time is worth showing: /ms in the driver in this second/longest call */
+                    if (sec_ms_[i] >= 0.5) n += _snprintf(line + n, sizeof line - n, " %s=%ld/%.0fms/%.1f", nm + 7, (long)c, sec_ms_[i], sec_max_[i]);
+                    else n += _snprintf(line + n, sizeof line - n, " %s=%ld", nm + 7, (long)c);   /* without "THRASH_" */
+                    sec_ms_[i] = 0; sec_max_[i] = 0;
+                    any = true;
+                }
+            }
+            if (pf_n_ && n < (int)sizeof line - 80) {
+                n += _snprintf(line + n, sizeof line - n, "  | pageflip ms %.1f %.1f %.1f", pf_min_, pf_sum_ / pf_n_, pf_max_);
+                pf_min_ = 1e9; pf_max_ = 0; pf_sum_ = 0; pf_n_ = 0;
+            }
+            if (any) log_.line("%s", line);
+            log_.flush();
+        }
+    }
+
+    BufferedLog log_;
+    HMODULE real_mod_;
+    DWORD tls_;
+    int first_;                      /* detailed calls per function (NBA2001_THRASH_FIRST) */
+    bool times_only_;
+    volatile LONG count_[kFnCount], sec_count_[kFnCount];
+    bool always_[kFnCount];
+    int limit_[kFnCount];
+    double sec_ms_[kFnCount], sec_max_[kFnCount];    /* time inside the driver, per function */
+    int pageflip_;
+    double pf_last_, pf_min_, pf_max_, pf_sum_;
+    long pf_n_;
+    volatile LONG stop_;
+    HANDLE ticker_;
+};
+
+static CallLog g_calls;
+
+}  /* namespace thrashlog */
+}  /* namespace nba2001 */
+
+/* the two entry points the thunks' assembly calls (C names) */
+void tl_enter(int i, uint32_t *stack) { nba2001::thrashlog::g_calls.enter(i, stack); }
+uint32_t tl_leave(int i, uint32_t result) { return nba2001::thrashlog::g_calls.leave(i, result); }
+
+extern "C" BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
 {
     (void)reserved;
     if (reason == DLL_PROCESS_ATTACH) {
         DisableThreadLibraryCalls(inst);
-        start(inst);
+        nba2001::thrashlog::g_calls.start(inst);
     } else if (reason == DLL_PROCESS_DETACH) {
-        stop();
+        nba2001::thrashlog::g_calls.stop();
     }
     return TRUE;
 }
-
-NBA2001_C_END

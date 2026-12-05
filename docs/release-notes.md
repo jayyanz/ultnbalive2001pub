@@ -3,6 +3,89 @@
 Owned by the development chat. One section per release, written as the work is done and checked again at the
 release candidate. Every change is listed, original-game faults fixed included (decisions P5).
 
+## Release 3: sound, game pads and rumble on SDL3 (version 0.2.0, build 20261205.1700)
+
+Status: finalised on 5 Dec 2026. Tested on one PC (a Windows 11 handheld) with the Debug build and an
+Xbox Series pad by Bluetooth: sound, the pad and its layout, pause and resume, rumble, the movie and replay
+skips, a pad switched off during play, and two players (pad and keyboard) all passed. The Main build of this
+stamp was not run on a PC; it passed in our own test set-up (Wine). Not tested on a PC: a pad by USB, a
+PlayStation pad, two pads at once (a virtual pad only), and a fresh install from a disc with this installer.
+
+| Package (in `Builds\Release 0.2.0 (20261205.1700)\`) | SHA-256 |
+|---|---|
+| `NBALive2001-0.2.0-Main.zip` | `8f612bdb83bdfdb14eec13001a28d83d81612a859ccf52dfd2b6f158b4030b71` |
+| `NBALive2001-0.2.0-Debug.zip` | `469b26c38decaa75b061785d1b22e977c2802f6330f1e9b12b5d27b95fa8dd36` |
+| `NBALive2001Setup-0.2.0.zip` | `7ee35586d7c59a5a87e17c7d7c520f84dd0fdb41092c14e2f09f3863870f7b18` |
+
+### New and changed files
+
+| File | What changed |
+|---|---|
+| `SDL3.dll`, `SDL3-LICENSE.txt` | New. SDL 3.2.26, 32-bit, as built by libsdl.org (zlib licence). Copy both into the game folder with the other files |
+| `nba2001core.dll` | Sound, game pads, rumble and pad extras, below |
+| `nba2001fix.ini.default` | New sections `[sound]` and `[pads]` |
+| `NBALive2001Setup.exe` | Does not copy the disc's `autorun` folder (the disc menu's art, 114 files the game never opens) |
+| `NBALive2001.exe`, `ddraw.dll`, the two loggers | Rebuilt from the converted source; no change in what they do |
+
+Without `SDL3.dll` in the game folder the game keeps its own DirectSound and DirectInput, as 0.1.0.
+
+### Sound
+
+- All sound (music, commentary, effects, the organ, movie sound) goes through SDL3. The game still mixes it
+  itself; we hand its mix to SDL, which plays it on any device at any rate.
+- With no sound device the game now runs: the sound is played into nothing. This ends the original game's
+  crash on quitting a match without a sound device.
+- Windows still loads `dsound.dll`, because the game's exe names it; nothing in it is called.
+
+### Game pads
+
+- Up to four pads through SDL3: Xbox, PlayStation and others, by USB or Bluetooth. DirectInput's own
+  joysticks are no longer given to the game. A pad can be plugged in at any time; open Controller Select
+  again to see it.
+- Layout, the PlayStation 2 version's (Xbox names in brackets): Cross (A) pass or switch player; Circle (B)
+  shoot or push; Square (X) crossover or steal; Triangle (Y) back down or jump; L1 (LB) direct pass or direct
+  switch; R1 (RB) turbo; L2 (LT) direct shoot or last man back; R2 (RT) fake or face up; Select (Back) call
+  play; Start pause. Left stick or D-pad moves. Controller Select shows the pad as "GENERIC"; the game's own
+  Configure Controller screen changes the layout.
+- In the menus a pad does only what the original game's pads did: Cross forward (and resume from the pause
+  menu), Circle back, the stick left and right. A pause made from a pad is that pad's: the mouse does nothing
+  until the pad resumes. Menu navigation by pad comes in the next release.
+- A pad unplugged during play: the game pauses, and the next pad plugged in takes over. (Left to itself the
+  game went to Controller Select and could hang.) Until a pad is plugged in again, Controller Select still
+  shows the one that was removed.
+- The keyboard plays as before, with or without a pad.
+
+### Rumble
+
+- On the six events the PlayStation 2 version rumbles on: dunk, rim hang, block, a knock between players (both
+  feel it), a hard knock, landing on the floor. Only the pad of the user who has that player rumbles.
+- The strengths and lengths are our own: the patterns of ultnbalive99's rumble.
+
+### Pad extras
+
+- Cross, Circle, Square or Start skips the start-up movies.
+- Cross, Circle or Square ends an automatic replay or a cut scene (it presses the game's own "continue" key,
+  Enter, which does nothing in live play).
+
+### Settings added to `nba2001fix.ini`
+
+| Section, name | Default | Meaning |
+|---|---|---|
+| `[sound] Sdl` | 1 | Sound through SDL3; 0 = the game's own DirectSound |
+| `[sound] LatencyMs` | 40 | Sound kept ahead, 20 to 250 ms; raise it if the sound crackles |
+| `[sound] Driver`, `DiskFile` | empty | An SDL audio driver by name, for tests |
+| `[pads] Sdl` | 1 | Game pads through SDL3; 0 = DirectInput's own joysticks |
+| `[pads] DeadZone` | 0 | Extra stick dead zone in per cent, on top of the game's own |
+| `[pads] Rumble` | 1 | 0 = no rumble |
+| `[pads] RumbleStrength` | 100 | Per cent, up to 200 |
+| `[pads] Extras` | 1 | 0 = pad buttons do not skip movies, replays and cut scenes |
+| `[pads] TestPad` | empty | Debug build: a file that drives a virtual pad, for our tests |
+
+### Under the bonnet
+
+- The whole source was converted to C++ (classes, handle wrappers, namespaces; no exceptions, no run-time
+  type information, the same Windows 98 imports).
+
 ## Release 2: the game on Windows 11 with our own files (version 0.1.0, build 20261204.1009)
 
 Status: finalised on 4 Dec 2026, released as a public beta (preview). Every

@@ -8,7 +8,7 @@
 #   export WINEARCH=win32 WINEPREFIX=<prefix>; wineboot -i
 #   printf 'pcm.!default { type plug slave.pcm "null" }\n' > ~/.asoundrc
 #       A sound device that plays to nowhere. Without one the game's sound start-up does not run and the
-#       game crashes going into a match (DittyFix=0) and on quitting one (docs/investigations.md 5.0.4).
+#       game crashes going into a match (DittyFix=0) and on quitting one.
 #   GAME=<a copy of the Test Environment, staged from the PC; files made writable (chmod -R u+w)>
 #   DIST=<src/dist>
 #   $GAME/nba2001fix.ini: "[launcher]" and "Quiet=1" (refusals are logged, not shown), plus what the run needs.

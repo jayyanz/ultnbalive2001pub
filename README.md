@@ -5,7 +5,7 @@ is protected with SafeDisc 2, which Windows 10 and 11 cannot run. This project k
 current PCs without changing any of its files: an installer copies the game from your own disc, and a
 launcher and a set of DLLs sit next to the game and fix it in memory as it runs.
 
-Work in progress. Version 0.1.0 is a beta (preview). So far:
+Work in progress. Version 0.1.0 is a beta (preview); version 0.2.0 (Release 3) adds sound, game pads and rumble. So far:
 
 **The installer** (`NBALive2001Setup.exe`).
 
@@ -28,14 +28,24 @@ of dgVoodoo):
   the game is in front. Frames are held to 60 a second.
 - Screenshot key (Page Down), frame rate display (Ctrl+F11), crash report.
 
+**Sound, game pads and rumble on SDL3** (Release 3, version 0.2.0):
+
+- Sound through SDL3 (`SDL3.dll`, shipped in the package). The game also runs with no sound device.
+- Up to four game pads through SDL3 (Xbox, PlayStation and others, USB or Bluetooth), plugged in at any
+  time. The default layout is the PlayStation 2 version's and can be changed on the game's own Configure
+  Controller screen. The keyboard still plays.
+- Rumble on dunks, rim hangs, blocks, knocks and falls, on the pad of the player involved.
+- A pad button skips the intro movies, automatic replays and cut scenes.
+- The installer no longer copies the disc's `autorun` folder.
+
 Start the game with `NBALive2001.exe`. Settings are in `nba2001fix.ini`; `docs/release-notes.md` has every
 change and setting.
 
-**Known problems.** A sound device is needed: with no sound output at all the game crashes when a match is
-quit to the menu (the original game's behaviour; our own sound comes in a later release). Sound, music and
-controllers are still the original game's own: play on the keyboard for now, game pads are not tested.
+**Known problems.** In 0.1.0 a sound device is needed and game pads are not supported (both are Release 3's
+work). In 0.2.0 the menus are still for the mouse: on a pad, Cross goes forward and resumes from the pause
+menu, Circle goes back; full menu navigation by pad comes in the next release.
 
-Planned after that: sound and gamepads on SDL3, and the rest of the ultnbalive98 feature set. See `src/README.md`.
+Planned after that: pad menu navigation, and the rest of the ultnbalive98 feature set. See `src/README.md`.
 
 **Unofficial.** Not affiliated with or endorsed by Electronic Arts. You need your own copy of the
 game. No EA code, data or art, and no exe, is included in this project or its downloads.
@@ -75,6 +85,12 @@ Output goes to `src/dist/`. `src/README.md` has the technical notes for every pa
 We do not ship EA assets or EA intellectual property: no game files, art, audio, video, text or database
 records, nothing made from them, and no exe. Anything that needs the game's own material is copied or
 generated on the user's machine from their own files. See [CONTRIBUTING.md](CONTRIBUTING.md) for the full rule.
+
+## Third-party components
+
+| Component | Licence | Licence file |
+|---|---|---|
+| SDL 3.2.26 (`src/third_party/SDL3.dll`, 32-bit, as built by libsdl.org; the same file as in ultnbalive98) | zlib | `src/third_party/SDL3-LICENSE.txt` |
 
 ## Licence
 

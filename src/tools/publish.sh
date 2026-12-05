@@ -11,7 +11,8 @@ mkdir -p "$OUT"
 git archive "$REV" $ALLOW | tar -x -C "$OUT"
 bad=0
 # 1. never public: built files, game formats, logs
-if find "$OUT" -type f | grep -iE '\.(exe|dll|zip|bmp|fsh|viv|dbf|cdx|asf|bnk|mad|lay|dat|hdr|wav|dmp|log)$'; then echo "publish: files above must not be public"; bad=1; fi
+# (the one built file that is allowed is SDL3.dll, third-party, with its licence beside it)
+if find "$OUT" -type f | grep -v '/src/third_party/SDL3\.dll$' | grep -iE '\.(exe|dll|zip|bmp|fsh|viv|dbf|cdx|asf|bnk|mad|lay|dat|hdr|wav|dmp|log)$'; then echo "publish: files above must not be public"; bad=1; fi
 # 2. personal details: names, machine names, drive and network paths
 if grep -rInE -i --exclude=publish.sh 'jayyanz|jay-pc|\bally\b|spoonnas|[A-Z]:\\_Development|\bjason\b|\brog\b' "$OUT"; then echo "publish: personal details above"; bad=1; fi
 # 3. private documents must not be in the snapshot (references to them from the source are allowed)
