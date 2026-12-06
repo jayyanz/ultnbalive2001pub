@@ -1,0 +1,52 @@
+/*
+ * How the wrapper (ddraw.dll) and the core find each other at run time without either gaining an
+ * export: the core leaves the address of one CoreLink in the environment variable NBA2001_CORE_LINK
+ * (hexadecimal) and the wrapper reads it on its first Flip. Both are in the game's process.
+ * Release 4 (frame record, step lock).
+ */
+#ifndef NBA2001_LINK_H
+#define NBA2001_LINK_H
+
+namespace nba2001 {
+
+struct CoreLink {
+    DWORD size;                                        /* of this structure, as the core built it */
+    void (__cdecl *frame_row)(const LONGLONG *v);      /* frame record: the wrapper's part of a row (NULL = no record) */
+    void (__cdecl *pace_key)(void);                    /* Debug: the pacing test key was pressed (NULL = no such key) */
+    volatile LONG pace_mode;                           /* 0 original clock, 1 precise clock, 2 step lock (the core sets it) */
+    volatile LONG max_fps;                             /* the wrapper's frame rate limit in force, 0 = none (the wrapper sets it) */
+    volatile LONG shift_x;                             /* game pixels to move what is drawn now to the right (the core sets it: overlays of a wide match) */
+    void (__cdecl *ddraw_text)(const char *key, const char *def, char *out, int cap);   /* a text setting of [ddraw], read by the core (the wrapper keeps its import table as it was) */
+    volatile LONG crt_want;                            /* the CRT filter asked for while the game runs (pad button): -1 as the ini says, 0 off, 1 auto */
+    volatile LONG crt_now;                             /* the CRT mode the wrapper is using (0 off, 1 auto, 2 sharp, 3 soft) */
+    volatile LONG overlays;                            /* 1 while the game draws its match overlays: the 3D of this frame is finished (the core sets it) */
+    volatile LONG screen_w, screen_h;                  /* the screen the picture fills, 0 until the wrapper's display exists or in a window (the wrapper sets them) */
+};
+
+/* the width of a wide game display of h lines on a screen of sw x sh (0 = the screen is not wider than 4:3) */
+static __inline DWORD wide_width(DWORD h, DWORD sw, DWORD sh)
+{
+    if (!sw || !sh || sw * 3 <= sh * 4) return 0;
+    return (h * sw / sh + 1) & ~1u;
+}
+
+static __inline void core_link_publish(const CoreLink *link)
+{
+    char hex[20];
+    _snprintf(hex, sizeof hex, "%lx", (unsigned long)(uintptr_t)link);
+    SetEnvironmentVariableA("NBA2001_CORE_LINK", hex);
+}
+
+static __inline CoreLink *core_link_find(void)
+{
+    char hex[20];
+    uintptr_t at = 0;
+    DWORD n = GetEnvironmentVariableA("NBA2001_CORE_LINK", hex, sizeof hex), i;
+    if (!n || n >= sizeof hex) return NULL;
+    for (i = 0; i < n; i++) at = at * 16 + (uintptr_t)(hex[i] <= '9' ? hex[i] - '0' : hex[i] - 'a' + 10);
+    return at && ((CoreLink *)at)->size >= sizeof(CoreLink) ? (CoreLink *)at : NULL;
+}
+
+}  /* namespace nba2001 */
+
+#endif

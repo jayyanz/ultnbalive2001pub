@@ -1,7 +1,7 @@
 #!/bin/sh
 # Builds ultnbalive2001 with mingw-w64 (i686, 32-bit), in the restricted C++ subset (README "C++ rules").
 #   ./build.sh            everything built so far (the installer)
-#   ./build.sh installer  NBALive2001Setup.exe only
+#   ./build.sh installer  NBALive2001Setup.exe only, carrying the files in dist/Main (build those first)
 #   ./build.sh main | debug   the Release 2 files: NBALive2001.exe (launcher), nba2001core.dll, ddraw.dll
 #                         (our DirectX 7 wrapper), nba2001fix.ini.default; Debug adds thrashlog.dll
 #   ./build.sh spike      the Release 2 spike tools (Debug only, never in a release): ddraw.dll
@@ -39,6 +39,13 @@ installer() {
             *) echo "build: refusing to package $f (not a release file)"; exit 1 ;;
         esac
     done
+    # the installer carries the Main release files (built first: ./build.sh main) and writes them after the disc
+    M=$SRC/dist/Main
+    for f in NBALive2001.exe nba2001core.dll ddraw.dll nba2001fix.ini.default SDL3.dll SDL3-LICENSE.txt CRT-SHADERS-LICENSE.txt; do
+        [ -f $M/$f ] || { echo "build: the installer needs dist/Main/$f (./build.sh main first)"; exit 1; }
+    done
+    python3 tools/pack_payload.py $O/NBALive2001Setup.exe $M/NBALive2001.exe $M/nba2001core.dll $M/ddraw.dll \
+        $M/nba2001fix.ini.default $M/SDL3.dll $M/SDL3-LICENSE.txt $M/CRT-SHADERS-LICENSE.txt
     rm -f dist/NBALive2001Setup-$VERSION.zip
     (cd $O && zip -q -9 -r ../NBALive2001Setup-$VERSION.zip .)
     echo "Setup $VERSION ($STAMP): $(cd $O && find . -type f | sed 's|^\./||' | tr '\n' ' ')"
@@ -71,6 +78,7 @@ game() {   # $1 Main or Debug
     $CC $CF -shared -o $O/ddraw.dll ddraw/ddraw.cpp ddraw/ddraw.def $B/ddraw.dll.res -Wl,--enable-stdcall-fixup -ldxguid -luuid
     cp common/nba2001fix.ini.default $O/
     cp third_party/SDL3.dll third_party/SDL3-LICENSE.txt $O/   # SDL3 (32-bit, 3.2.x) ships with its zlib licence
+    cp third_party/CRT-SHADERS-LICENSE.txt $O/                # the CRT filter's shaders (MIT) ship with their licence
     if [ $V = Debug ]; then
         python3 tools/gen_thrash_thunks.py thrash_log
         python3 tools/gen_ddraw_thunks.py ddraw_log
@@ -81,7 +89,7 @@ game() {   # $1 Main or Debug
     fi
     for f in $(cd $O && find . -type f | sed 's|^\./||'); do
         case "$f" in
-            NBALive2001.exe|nba2001core.dll|ddraw.dll|nba2001fix.ini.default|SDL3.dll|SDL3-LICENSE.txt) ;;
+            NBALive2001.exe|nba2001core.dll|ddraw.dll|nba2001fix.ini.default|SDL3.dll|SDL3-LICENSE.txt|CRT-SHADERS-LICENSE.txt) ;;
             thrashlog.dll|ddrawlog.dll) [ $V = Debug ] || { echo "build: the loggers are Debug only"; exit 1; } ;;
             *) echo "build: refusing to package $f (not a release file)"; exit 1 ;;
         esac
@@ -95,7 +103,7 @@ game() {   # $1 Main or Debug
 
 case "${1:-all}" in
     installer) installer ;;
-    all) installer; game Main; game Debug ;;
+    all) game Main; game Debug; installer ;;
     main) game Main ;;
     debug) game Debug ;;
     spike) spike ;;

@@ -14,6 +14,9 @@
 #        missing arguments (1)
 #   R1.3 cancel mid-copy from the window: no partial file, and a second run over the same folder completes
 #   R1.4 install folder with spaces
+#   0.3.0: the fix files the installer carries are written and match dist/Main by SHA-256; no nba2001fix.ini
+#   0.3.0: the disc as a Joliet .iso and as a raw .bin with its .cue installs the same files, byte for byte; a
+#          file that is not a CD image and another CD image are refused (needs genisoimage)
 set -u
 HERE=$(cd "$(dirname "$0")" && pwd)
 W=$1; EXE=$2; EARLY=$3; LATE=$4
@@ -34,7 +37,8 @@ expect() {   # $1 disc folder
         '^(setup|directx|support|autorun|ndat|edocs)/|^(nbawin\.exe|autorun\.exe|autorun\.inf|nba_uninst\.exe|nbawin\.ico|secdrv\.sys|drvmgt\.dll|automenu\.(exe|apm|ico)|[0-9]{8}\.(tmp|016|256))$' \
         | sort)
 }
-installed() { (cd "$1" && find . -type f | sed 's|^\./||' | grep -vE '^(nbawin\.exe|logs/install\.log)$' | sort); }
+FIX="NBALive2001.exe nba2001core.dll ddraw.dll nba2001fix.ini.default SDL3.dll SDL3-LICENSE.txt CRT-SHADERS-LICENSE.txt"
+installed() { (cd "$1" && find . -type f | sed 's|^\./||' | grep -vE '^(nbawin\.exe|logs/install\.log|NBALive2001\.exe|nba2001core\.dll|ddraw\.dll|nba2001fix\.ini\.default|SDL3\.dll|SDL3-LICENSE\.txt|CRT-SHADERS-LICENSE\.txt)$' | sort); }
 run() { wine "$SETUP" "$@" >/dev/null 2>&1; echo $?; }
 
 for P in early late; do
@@ -57,12 +61,37 @@ for P in early late; do
     check "$P pressing: the 12 folders exist" "$miss" 0
     [ "$(sha256sum < "$T/nbawin.exe")" = "$(sha256sum < "$EXE")" ] && ok "$P pressing: nbawin.exe is the NLSC exe" || bad "$P pressing: nbawin.exe"
     grep -q "install complete" "$T/logs/install.log" && ok "$P pressing: log says complete" || bad "$P pressing: log"
+    fx=0; for f in $FIX; do cmp -s "$T/$f" "$HERE/../dist/Main/$f" || { fx=1; echo "      fix file $f missing or not dist/Main's"; }; done
+    check "$P pressing: the 7 fix files written, each the same as dist/Main's" "$fx" 0
+    [ -e "$T/nba2001fix.ini" ] && bad "$P pressing: nba2001fix.ini was written" || ok "$P pressing: no nba2001fix.ini (the launcher makes it)"
     ro=$(find "$T" -type f ! -perm -u+w | wc -l)
     check "$P pressing: no read-only files" "$ro" 0
 done
 if cmp -s "$W/early.got" "$W/late.got"; then ok "both pressings install the same file names"; else bad "pressings differ"; fi
 n=$(grep -ciE 'skip (file|folder) \(disc only\): (automenu\.(exe|apm|ico)|ndat|edocs).?$' "$W/install late/logs/install.log")
 check "late pressing: log lists the five extras as skipped" "$n" 5
+
+# 0.3.0: the disc as an image file. A Joliet .iso of the earlier pressing's mock (genisoimage), and the same as
+# a raw 2,352-byte .bin with its .cue (tests/rawimage.py); each must install what the folder did, byte for byte
+if command -v genisoimage >/dev/null; then
+    genisoimage -quiet -J -joliet-long -iso-level 2 -V NBA2001 -o "$W/disc early.iso" "$W/disc early"
+    python3 "$HERE/rawimage.py" "$W/disc early.iso" "$W/disc early.bin" "$W/disc early.cue"
+    for I in iso cue; do
+        T="$W/install from $I"
+        check "image: install from the .$I returns 0" "$(run "/source=$(wp "$W/disc early.$I")" "/target=$(wp "$T")" "/exe=$(wp "$EXE")" /quiet)" 0
+        installed "$T" > "$W/$I.got"
+        cmp -s "$W/early.expect" "$W/$I.got" && ok "image .$I: file set exact" || { bad "image .$I: file set differs"; diff "$W/early.expect" "$W/$I.got" | head -10; }
+        same=0; while read -r f; do cmp -s "$W/disc early/$f" "$T/$f" || { same=1; echo "      differs: $f"; break; }; done < "$W/$I.got"
+        check "image .$I: every file the same as on the disc" "$same" 0
+        fx=0; for f in $FIX; do cmp -s "$T/$f" "$HERE/../dist/Main/$f" || fx=1; done
+        check "image .$I: the 7 fix files written" "$fx" 0
+    done
+    grep -q "2352-byte sectors (data at +16), Joliet names" "$W/install from cue/logs/install.log" && ok "image .cue: read as raw Mode 1 with Joliet names" || bad "image .cue: log"
+    head -c 1000000 /dev/urandom > "$W/not a disc.iso"
+    check "image: a file that is not a CD image refused (2)" "$(run "/source=$(wp "$W/not a disc.iso")" "/target=$(wp "$W/r5")" "/exe=$(wp "$EXE")" /quiet)" 2
+    genisoimage -quiet -J -o "$W/other.iso" "$HERE"
+    check "image: another CD image refused (2)" "$(run "/source=$(wp "$W/other.iso")" "/target=$(wp "$W/r6")" "/exe=$(wp "$EXE")" /quiet)" 2
+else bad "image tests: genisoimage is not installed"; fi
 
 # refusals
 head -c 3575808 /dev/zero > "$W/unknown.exe"

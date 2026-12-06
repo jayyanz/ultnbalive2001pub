@@ -200,6 +200,11 @@ public:
             }
             return;
         }
+        {   /* the right stick button is not one of the game's ten: it switches the CRT filter (once a press) */
+            static bool was[8];
+            bool r3 = g_sdl.GetGamepadButton(gp, kSdlRightStick) != 0;
+            if (i >= 0 && i < 8) { if (r3 && !was[i]) link_crt_toggle(); was[i] = r3; }
+        }
         for (b = 0; b < kPadButtons; b++) {
             bool down = order[b] >= 0 ? g_sdl.GetGamepadButton(gp, order[b]) : g_sdl.GetGamepadAxis(gp, -order[b]) > 12000;
             if (down) s->rgbButtons[b] = 0x80;

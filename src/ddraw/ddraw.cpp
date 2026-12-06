@@ -42,6 +42,8 @@
 #include "nba2001_build.h"
 #include "nba2001_types.h"
 #include "nba2001_runtime.h"
+#include "nba2001_link.h"
+#include <dwmapi.h>
 
 extern "C" {
 void dw_unimplemented(int f, int s, uint32_t ret);      /* called by the stubs' assembly */
@@ -67,6 +69,7 @@ Stopwatch g_time;
 LineLog g_log;                 /* logs\<session>\ddraw.log */
 IniSection g_settings;         /* nba2001fix.ini, section [ddraw] */
 }
+static CoreLink *g_core;       /* the core, once found (common/nba2001_link.h); NULL without it */
 static char g_dir[MAX_PATH];   /* the game folder, with a trailing backslash */
 
 static volatile LONG g_unimpl[DW_IFACES][DW_MAX_SLOTS];
@@ -106,8 +109,11 @@ typedef struct surf {
     int primary, locked, client, dirty;
     DWORD fourcc, linear;          /* a DXT texture: its code and size in bytes (4x4 blocks of 8 or 16 bytes) */
     BYTE *shadow;                  /* the back buffer as the renderer last saw it */
+    BYTE *laid;                    /* the back buffer: what the game last wrote to each pixel (see readback) */
     ID3D11Texture2D *tex;          /* a texture surface as a Direct3D 11 texture */
     ID3D11ShaderResourceView *srv;
+    UINT levels;                   /* how many mip levels that texture has */
+    int held;                      /* that texture is our full-resolution copy of a frame the game captured (FullResHeld) */
 } surf;
 
 typedef struct { face f; LONG ref; surf *target; D3DVIEWPORT7 vp; } devobj;
@@ -259,6 +265,7 @@ static void surf_free(surf *s)
         if (s->tex) ID3D11Texture2D_Release(s->tex);
         if (s->mem && !s->client) HeapFree(GetProcessHeap(), 0, s->mem);
         if (s->shadow) HeapFree(GetProcessHeap(), 0, s->shadow);
+        if (s->laid) HeapFree(GetProcessHeap(), 0, s->laid);
         s->f.vt = NULL;                                  /* a call on a freed surface faults at once, not later */
         HeapFree(GetProcessHeap(), 0, s);
         InterlockedIncrement(&g_surf_freed);
@@ -386,19 +393,24 @@ static HRESULT WINAPI dd_TestCooperativeLevel(face *f) { (void)f; return DD_OK; 
 static HRESULT WINAPI dd7_EnumDisplayModes(face *f, DWORD flags, DDSURFACEDESC2 *want, void *ctx, LPDDENUMMODESCALLBACK2 cb)
 {
     static const WORD modes[][2] = { { 640, 480 }, { 800, 600 }, { 1024, 768 }, { 1280, 1024 }, { 1600, 1200 } };
-    int i, b;
+    DWORD sw = (DWORD)GetSystemMetrics(SM_CXSCREEN), sh = (DWORD)GetSystemMetrics(SM_CYSCREEN);
+    int i, b, wide;
     (void)f; (void)flags; (void)want;
     if (!cb) return DDERR_INVALIDPARAMS;
+    /* each 4:3 size, and the same height in the screen's own shape for widescreen matches (the core asks for it) */
     for (b = 16; b <= 32; b += 16)
-        for (i = 0; i < 5; i++) {
-            DDSURFACEDESC2 d;
-            memset(&d, 0, sizeof d);
-            d.dwSize = sizeof d;
-            d.dwFlags = DDSD_HEIGHT | DDSD_WIDTH | DDSD_PITCH | DDSD_PIXELFORMAT | DDSD_REFRESHRATE;
-            d.dwWidth = modes[i][0]; d.dwHeight = modes[i][1]; d.lPitch = modes[i][0] * b / 8; d.dwRefreshRate = 60;
-            pf_display(&d.ddpfPixelFormat, (DWORD)b);
-            if (cb(&d, ctx) == DDENUMRET_CANCEL) return DD_OK;
-        }
+        for (wide = 0; wide < 2; wide++)
+            for (i = 0; i < 5; i++) {
+                DDSURFACEDESC2 d;
+                DWORD w = modes[i][0], h = modes[i][1];
+                if (wide && (w * 3 != h * 4 || (w = wide_width(h, sw, sh)) == 0)) continue;
+                memset(&d, 0, sizeof d);
+                d.dwSize = sizeof d;
+                d.dwFlags = DDSD_HEIGHT | DDSD_WIDTH | DDSD_PITCH | DDSD_PIXELFORMAT | DDSD_REFRESHRATE;
+                d.dwWidth = w; d.dwHeight = h; d.lPitch = w * b / 8; d.dwRefreshRate = 60;
+                pf_display(&d.ddpfPixelFormat, (DWORD)b);
+                if (cb(&d, ctx) == DDENUMRET_CANCEL) return DD_OK;
+            }
     return DD_OK;
 }
 
@@ -559,6 +571,60 @@ static HRESULT WINAPI sf_Unlock(face *f, RECT *r)
     return DD_OK;
 }
 
+/*
+ * The frame record (Debug, [core] FrameLog=1; Release 4, spike S4.1). The core keeps it (logs\<session>\
+ * frames.csv, columns described there) and takes our part of each row through its CoreLink: when the Flip
+ * reached us, the wait of the frame rate limit, the time to Present, where the frame fell among the
+ * screen's refreshes as the desktop compositor and DXGI report it, and the frame rate limit in force.
+ */
+typedef HRESULT (WINAPI *dwm_timing_fn)(HWND, DWM_TIMING_INFO *);
+static dwm_timing_fn g_dwm_timing;
+static LARGE_INTEGER g_frame_freq;
+
+static LONGLONG frame_us(LONGLONG qpc) { return qpc / g_frame_freq.QuadPart * 1000000 + qpc % g_frame_freq.QuadPart * 1000000 / g_frame_freq.QuadPart; }
+static LONGLONG frame_now(void) { LARGE_INTEGER t; QueryPerformanceCounter(&t); return frame_us(t.QuadPart); }
+
+/* on the first Flip: find the core; returns whether a frame record is being kept */
+static int frame_record(void)
+{
+    static int state = -1;
+    if (state < 0) {
+        HMODULE dwm;
+        if (!g_core) g_core = core_link_find();
+        state = g_core && g_core->frame_row;
+        if (!state) return 0;
+        QueryPerformanceFrequency(&g_frame_freq);
+        dwm = LoadLibraryA("dwmapi.dll");
+        g_dwm_timing = dwm ? (dwm_timing_fn)GetProcAddress(dwm, "DwmGetCompositionTimingInfo") : NULL;
+        g_log.line("FrameLog: on; compositor timing %s", g_dwm_timing ? "available" : "not available");
+    }
+    return state;
+}
+
+/* v[0..7]: vblank_us, refresh, period_ns, pc, prc, src, sync_us, flags */
+static void frame_display(LONGLONG *v)
+{
+    DWM_TIMING_INFO ti;
+    DXGI_FRAME_STATISTICS st;
+    static int said;
+    int i;
+    for (i = 0; i < 8; i++) v[i] = 0;
+    memset(&ti, 0, sizeof ti); ti.cbSize = sizeof ti;
+    if (g_dwm_timing && SUCCEEDED(g_dwm_timing(NULL, &ti))) {
+        v[0] = frame_us((LONGLONG)ti.qpcVBlank);
+        v[1] = (LONGLONG)ti.cRefresh;
+        v[2] = frame_us((LONGLONG)ti.qpcRefreshPeriod * 1000);
+        v[7] |= 1;
+        if (!said) { said = 1; g_log.line("FrameLog: the compositor reports %lu/%lu Hz", (DWORD)ti.rateRefresh.uiNumerator, (DWORD)ti.rateRefresh.uiDenominator); }
+    }
+    memset(&st, 0, sizeof st);
+    if (g_renderer.swap_ && SUCCEEDED(IDXGISwapChain_GetFrameStatistics(g_renderer.swap_, &st))) {
+        v[3] = st.PresentCount; v[4] = st.PresentRefreshCount; v[5] = st.SyncRefreshCount;
+        v[6] = frame_us(st.SyncQPCTime.QuadPart);
+        v[7] |= 2;
+    }
+}
+
 static HRESULT WINAPI sf_Flip(face *f, face *target, DWORD flags)
 {
     CallTimer tm_(T_FLIP);
@@ -567,6 +633,18 @@ static HRESULT WINAPI sf_Flip(face *f, face *target, DWORD flags)
     (void)target; (void)flags;
     if (!s->back) return DDERR_NOTFLIPPABLE;
     (void)m;
+    if (frame_record() && NBA2001_DEBUG) {
+        LONGLONG v[12];
+        v[0] = frame_now();
+        g_renderer.pace();
+        v[1] = frame_now() - v[0];
+        g_renderer.present(s->back);
+        v[2] = frame_now() - v[0] - v[1];
+        frame_display(v + 3);
+        v[11] = g_renderer.max_fps_;
+        g_core->frame_row(v);
+        return DD_OK;
+    }
     g_renderer.pace();                                   /* as the original Flip waited for the display */
     g_renderer.present(s->back);
     return DD_OK;
@@ -646,14 +724,20 @@ static HRESULT WINAPI sf_Blt(face *f, RECT *dr, face *srcf, RECT *sr, DWORD flag
 
 static HRESULT WINAPI gm_GetGammaRamp(face *f, DWORD flags, DDGAMMARAMP *ramp)
 {
-    int i;
     (void)f; (void)flags;
     if (!ramp) return DDERR_INVALIDPARAMS;
-    for (i = 0; i < 256; i++) ramp->red[i] = ramp->green[i] = ramp->blue[i] = (WORD)(i * 257);
+    g_renderer.get_ramp(ramp);
     return DD_OK;
 }
 
-static HRESULT WINAPI gm_SetGammaRamp(face *f, DWORD flags, DDGAMMARAMP *ramp) { (void)f; (void)flags; (void)ramp; return DD_OK; }
+/* the game's Gamma slider ends here: the renderer applies the ramp to the whole picture (d3d11_render.inc) */
+static HRESULT WINAPI gm_SetGammaRamp(face *f, DWORD flags, DDGAMMARAMP *ramp)
+{
+    (void)f; (void)flags;
+    if (!ramp) return DDERR_INVALIDPARAMS;
+    g_renderer.set_ramp(ramp);
+    return DD_OK;
+}
 
 /* ------------------------------------------------------------------------- */
 /* IDirect3D7, IDirect3D3, IDirect3DDevice7                                  */
@@ -798,7 +882,8 @@ static HRESULT WINAPI dv_SetTextureStageState(face *f, DWORD stage, DWORD type, 
     (void)f;
     if (stage < 8 && type < 32) {
         if (type == D3DTSS_ADDRESS) { g_renderer.st_.tss[stage][D3DTSS_ADDRESSU] = g_renderer.st_.tss[stage][D3DTSS_ADDRESSV] = value; g_renderer.st_.samp_dirty = 1; }
-        if (g_renderer.st_.tss[stage][type] != value && stage == 0 && (type == D3DTSS_ADDRESSU || type == D3DTSS_ADDRESSV || type == D3DTSS_MAGFILTER || type == D3DTSS_MINFILTER)) g_renderer.st_.samp_dirty = 1;
+        if (g_renderer.st_.tss[stage][type] != value && stage == 0 && (type == D3DTSS_ADDRESSU || type == D3DTSS_ADDRESSV || type == D3DTSS_MAGFILTER || type == D3DTSS_MINFILTER ||
+            type == D3DTSS_MIPFILTER || type == D3DTSS_MIPMAPLODBIAS)) g_renderer.st_.samp_dirty = 1;
         g_renderer.st_.tss[stage][type] = value;
     }
     return D3D_OK;

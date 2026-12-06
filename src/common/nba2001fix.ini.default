@@ -10,6 +10,22 @@
 ; Log=0            logs\<session>\core.log (Debug build: on)
 ; ThrashLog=0      Debug build: log the game's calls to dx7z.dll (logs\thrash_log.txt)
 ; LogFileOpens=0   Debug build: list every file the game opens
+; FrameLog=0       Debug build: 1 = a record of every frame (when it was shown, how many game steps it held) in
+;                  logs\<session>\frames.csv, for measuring uneven motion. With it, Ctrl+F10 switches MaxFps between
+;                  60 and 120 and Ctrl+F9 goes round the pacing modes (0 as 0.2.0, 1 TimerFix, 2 StepLock) while the
+;                  game runs; the frame rate display (Ctrl+F11) then shows mode x 1000 + frames a second
+; TimerFix=0       1 = the game's 1/120 s clock is driven from the performance counter, not the Windows timer
+; StepLock=1       in play every frame moves the game on by exactly one step, for even motion (the original takes none,
+;                  one or two as its clock's ticks fall); 0 = as 0.2.0
+; CardFix=1        above 60 frames a second the animated card between plays keeps its speed (the original's slows down
+;                  and stutters there); 0 = original
+; Widescreen=1     matches fill a wide screen: the view is widened at the sides (nothing is cut off or stretched), the score
+;                  and other overlays keep their places in the middle; 0 = matches 4:3 with black bars, as 0.2.0
+; WideOverlays=screen  where the score, clocks and stat boxes sit in a wide match: screen = laid out for the whole
+;                  picture, so what sits at an edge sits at the screen's edge; 4:3 = their original places, in the middle
+; DistanceDetail=full   how much detail players, bench players and referees keep with distance: full = everyone always at
+;                  full detail; auto = the game's limits scaled by the picture's height / 480; original = the game's own limits
+;                  (made for 640x480)
 ; DittyFix=1        original-game fault fixed: a crash going into a match when the organ stings were not set up; 0 = as the original
 ; DeviceInfoFix=1   original-game fault fixed: poor motion in a match, the game asked Windows to describe its input devices every frame; 0 = original
 ; CpuSpeedFix=1     original-game fault fixed: intro movie with every other line dark on processors of 2.15 GHz and up; 0 = original
@@ -35,11 +51,32 @@
 
 [ddraw]
 ; Log=0            logs\<session>\ddraw.log (Debug build: on)
-; FullScreen=1     1 = borderless window over the desktop, 4:3 picture centred; 0 = a window of the game's size
+; FullScreen=1     1 = borderless window over the desktop; 0 = a window of the game's size (the size set in the game's
+;                  resolution menu, wide in a match with Widescreen=1), in the middle of the screen, moved by its title bar
 ; CompressedTextures=1   1 = the game's compressed (DXT) textures go to the graphics card as they are; 0 = not offered
 ; ScreenshotKey=1  Page Down saves the picture to screenshots\ in the game folder (BMP); 0 = off
 ; FpsKey=1         Ctrl+F11 shows or hides the frames-per-second number; 0 = off
 ; ShowFps=0        1 = the number is shown from the start
 ; MaxFps=60        frames a second at most, as the original waited for the display; 0 = no limit
+; MipMaps=1        the smaller copies the game makes of its textures are used for far surfaces, as the game asks (less
+;                  shimmer); 0 = not used, as up to 0.2.0
+; Trilinear=1      those copies are blended into one another, so no line shows where one takes over; 0 = off
+; Anisotropy=16    sharper textures on surfaces seen at an angle (the floor): 2, 4, 8 or 16; 0 = off
+; Msaa=4           smoother edges in the 3D: 2, 4 or 8 samples a pixel; 0 = off (for a slower PC)
+; RenderScale=100  the 3D drawn at this many per cent of its size and scaled to the picture (50 to 400); above 100 is
+;                  smoother and slower
+; CRT=off          the picture shown as the game's own 480 lines on a simulated CRT (the sharp high-resolution 3D is given
+;                  up while it is on): auto (picked by screen height: the VGA look at exactly two lines a game line on
+;                  1080 lines, crt-hyllian on taller screens), sharp, soft. Shaders from DOSBox Staging (MIT licence)
+; Scaling=standard  how the menus and other 2D art (the score in a match) are enlarged:
+;                   standard = smoothly (as 0.2.0); sharp = every pixel of the art a sharp block, only its rim smoothed;
+;                   integer = as sharp, and the picture is the largest whole multiple of 480 lines that fits the screen
+;                   (black around it)
+; FullResHeld=1    the picture the game freezes at a camera cut (the card that turns away) kept at the full drawn
+;                  resolution; 0 = the game's own 256x256
+; DepthBits=16     32 = a finer depth buffer, for far surfaces that flicker against each other; 16 is what the game was made for
+; Fxaa=0           1 = edges in the 3D of a match smoothed after drawing (cheaper than Msaa; the score and menus are not touched)
+; Sharpen=0        1 to 100 = the 3D of a match sharpened (contrast-adaptive, after AMD FidelityFX CAS)
+; Deband=0         1 = fine noise on the 3D of a match that breaks up the bands of the game's 16-bit textures and fog
 ; CallLog=0        Debug build: 1 = every DirectX 7 call of the game's renderer is logged by ddrawlog.dll
 ;                  to logs\ddraw_log.txt (large and slow; for fault finding)

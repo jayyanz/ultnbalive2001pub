@@ -26,6 +26,7 @@
 /* where the picture sits: the game's display, the render target, the window (set by Renderer::layout) */
 struct Picture {
     DWORD gw, gh;                  /* the game's display */
+    DWORD tw, th;                  /* the render target the 3D is drawn into */
     DWORD rw, rh;                  /* render target = the picture */
     DWORD sw, sh;                  /* window and swap chain */
     int px, py, full;              /* where the picture sits in the window */
@@ -38,7 +39,7 @@ static const char g_hlsl[] =
 "struct VI { float4 p : POSITION; float4 d : COLOR0; float4 s : COLOR1; float2 t : TEXCOORD0; };\n"
 "struct VO { float4 p : SV_Position; float4 d : COLOR0; float4 s : COLOR1; float2 t : TEXCOORD0; };\n"
 "VO vs_game(VI i) { VO o; float w = 1.0 / max(i.p.w, 1e-6);\n"
-"  o.p = float4((i.p.x * vp.x - 1.0) * w, (1.0 - i.p.y * vp.y) * w, i.p.z * w, w); o.d = i.d; o.s = i.s; o.t = i.t; return o; }\n"
+"  o.p = float4(((i.p.x + vp.z) * vp.x - 1.0) * w, (1.0 - i.p.y * vp.y) * w, i.p.z * w, w); o.d = i.d; o.s = i.s; o.t = i.t; return o; }\n"
 "float4 arg(float a, float4 tex, float4 dif, float4 spec) {\n"
 "  if (a < 1.5) return dif; if (a < 2.5) return tex; if (a < 3.5) return tfactor; return spec; }\n"
 "float4 op(float o, float4 a, float4 b) {\n"
@@ -46,8 +47,18 @@ static const char g_hlsl[] =
 "  if (o < 5.5) return a * b * 2.0; if (o < 6.5) return a * b * 4.0; if (o < 7.5) return a + b;\n"
 "  if (o < 8.5) return a + b - 0.5; if (o < 9.5) return (a + b - 0.5) * 2.0; if (o < 10.5) return a - b;\n"
 "  if (o < 11.5) return a + b - a * b; return a * b; }\n"
-"float4 ps_game(VO i) : SV_Target {\n"
-"  float4 tex = misc.y > 0.5 ? tx.Sample(sm, i.t) : float4(1, 1, 1, 1);\n"
+/* 2D art with Scaling=sharp or integer: each pixel of the art a sharp block, smoothed only over the one screen
+   pixel where two of them meet (sampled with a smooth filter at the place this gives). The scale, screen pixels
+   to one pixel of the art, is handed in (misc.z: the target's width over the game's). It was first worked out in
+   the shader from how the texture place changes from pixel to pixel; along the edges of triangles that goes
+   wrong, and the art showed rows of dots where its triangles meet (on a test PC, 6 Dec 2026: faint dotted
+   lines across the menus, dashes round the line-up heads). */
+"float2 sharp(float2 uv, float scale) { float2 sz; tx.GetDimensions(sz.x, sz.y);\n"
+"  float2 t = uv * sz, d = frac(t) - 0.5; float region = 0.5 - 0.5 / max(scale, 1.0);\n"
+"  return (floor(t) + (d - clamp(d, -region, region)) * max(scale, 1.0) + 0.5) / sz; }\n"
+"float4 game(VO i) {\n"
+"  float2 uv = misc.z > 0.5 ? sharp(i.t, misc.z) : i.t;\n"
+"  float4 tex = misc.y > 0.5 ? tx.Sample(sm, uv) : float4(1, 1, 1, 1);\n"
 "  float4 c;\n"
 "  c.rgb = op(ops.x, arg(ops.y, tex, i.d, i.s), arg(ops.z, tex, i.d, i.s)).rgb;\n"
 "  c.a = op(ops.w, arg(ops2.x, tex, i.d, i.s), arg(ops2.y, tex, i.d, i.s)).a;\n"
@@ -58,17 +69,174 @@ static const char g_hlsl[] =
 "    else if (f < 4.5) keep = c.a <= r ? 1.0 : 0.0; else if (f < 5.5) keep = c.a > r ? 1.0 : 0.0;\n"
 "    else if (f < 6.5) keep = c.a != r ? 1.0 : 0.0; else if (f < 7.5) keep = c.a >= r ? 1.0 : 0.0; }\n"
 "  clip(keep - 0.5);\n"
+"  if (vp.w > 0.5) c.a = saturate(c.a * 8.0);      /* Debug, ShadowTest=1: the shadows dark enough to count their layers */\n"
 "  return saturate(c); }\n"
+"float4 ps_game(VO i) : SV_Target { return game(i); }\n"
+/* DepthBits=32: a draw whose corners all have one depth gets exactly that depth at every pixel (the shadows
+   count on "not equal" failing the second time; interpolation would be a step off here and there) */
+"struct PZ { float4 c : SV_Target; float d : SV_Depth; };\n"
+"PZ ps_game_z(VO i) { PZ o; o.c = game(i); o.d = misc.w; return o; }\n"
 "struct QO { float4 p : SV_Position; float2 t : TEXCOORD0; };\n"
 "QO vs_quad(uint id : SV_VertexID) { QO o; o.t = float2(id == 1 ? 2.0 : 0.0, id == 2 ? 2.0 : 0.0);\n"
 "  o.p = float4(o.t.x * 2.0 - 1.0, 1.0 - o.t.y * 2.0, 0, 1); return o; }\n"
 "float4 ps_quad(QO i) : SV_Target { return tx.Sample(sm, i.t); }\n"
+"float4 ps_opaque(QO i) : SV_Target { return float4(tx.Sample(sm, i.t).rgb, 1.0); }\n"
+/* The three passes on the finished 3D of a match, before the game's overlays are drawn over it (post()).
+   misc.xy = one pixel of the target; ops.x = sharpening 0..1; ops.y = 1 for debanding. */
+/* Edge smoothing of our own, after the published idea of FXAA (Lottes): where brightness steps between
+   neighbours, blend along the edge; flat areas and fine texture are left. */
+"float luma(float3 c) { return dot(c, float3(0.299, 0.587, 0.114)); }\n"
+"float4 ps_edge(QO i) : SV_Target { float2 px = misc.xy; float3 m = tx.Sample(sm, i.t).rgb;\n"
+"  float lm = luma(m), ln = luma(tx.Sample(sm, i.t + float2(0, -px.y)).rgb), ls = luma(tx.Sample(sm, i.t + float2(0, px.y)).rgb);\n"
+"  float lw = luma(tx.Sample(sm, i.t + float2(-px.x, 0)).rgb), le = luma(tx.Sample(sm, i.t + float2(px.x, 0)).rgb);\n"
+"  float lo = min(lm, min(min(ln, ls), min(lw, le))), hi = max(lm, max(max(ln, ls), max(lw, le))), range = hi - lo;\n"
+"  if (range < max(0.0312, hi * 0.125)) return float4(m, 1.0);\n"
+"  float2 dir = abs(ln - ls) > abs(lw - le) ? float2(1.0, 0.0) : float2(0.0, 1.0);   /* along the edge */\n"
+"  float3 a = 0.5 * (tx.Sample(sm, i.t + dir * px * 0.5).rgb + tx.Sample(sm, i.t - dir * px * 0.5).rgb);\n"
+"  float3 b = 0.5 * a + 0.25 * (tx.Sample(sm, i.t + dir * px * 1.5).rgb + tx.Sample(sm, i.t - dir * px * 1.5).rgb);\n"
+"  float lb = luma(b); return float4(lb < lo || lb > hi ? a : b, 1.0); }\n"
+/* Sharpening: contrast-adaptive, after AMD FidelityFX CAS (MIT licence): each pixel is pushed away from the
+   mean of its four neighbours, less where the neighbourhood already has contrast, never past its range.
+   Debanding: a little noise below one step of 8 bits, which breaks up the bands of 16-bit textures and fog. */
+"float4 ps_sharp(QO i) : SV_Target { float2 px = misc.xy; float3 e = tx.Sample(sm, i.t).rgb;\n"
+"  float3 b = tx.Sample(sm, i.t + float2(0, -px.y)).rgb, d = tx.Sample(sm, i.t + float2(-px.x, 0)).rgb;\n"
+"  float3 f = tx.Sample(sm, i.t + float2(px.x, 0)).rgb, h = tx.Sample(sm, i.t + float2(0, px.y)).rgb;\n"
+"  if (ops.x > 0.0) { float3 mn = min(e, min(min(b, d), min(f, h))), mx = max(e, max(max(b, d), max(f, h)));\n"
+"    float3 amp = sqrt(saturate(min(mn, 1.0 - mx) / max(mx, 1e-4)));\n"
+"    float3 w = amp * (-1.0 / lerp(8.0, 5.0, ops.x));\n"
+"    e = saturate((e + (b + d + f + h) * w) / (1.0 + 4.0 * w)); }\n"
+"  if (ops.y > 0.0) { float n = frac(sin(dot(i.p.xy + misc.zw, float2(12.9898, 78.233))) * 43758.5453);\n"
+"    float n2 = frac(sin(dot(i.p.xy + misc.zw, float2(39.3468, 11.135))) * 24634.6345); e += (n + n2 - 1.0) / 255.0; }\n"
+"  return float4(e, 1.0); }\n"
+/*
+ * CRT filter ([ddraw] CRT=off|auto|sharp|soft, off by default), as in ultnbalive98 0.7.2. HLSL ports of two
+ * DOSBox Staging shaders (resources/shaders/crt/):
+ *   crt-hyllian.glsl: SPDX-FileCopyrightText 2020-2026 The DOSBox Staging Team,
+ *     2021-2020 Hyllian <sergiogdb@gmail.com>, 2020-2020 Tyrells. SPDX-License-Identifier: MIT.
+ *     Hyllian's CRT shader, ported from Libretro's crt-hyllian.glslp by Tyrells. Its mask_weights()
+ *     is by hunterk (public domain).
+ *   vga-1080p.glsl: SPDX-FileCopyrightText 2020-2026 The DOSBox Staging Team. SPDX-License-Identifier: MIT.
+ * The MIT licence text is in third_party/CRT-SHADERS-LICENSE.txt and ships with every release.
+ * Changes for this port: GLSL to HLSL (shader model 4), parameters fixed per preset and passed in the
+ * constant buffer (ops = beam profile, ops2 = p0, tfactor = layout, output start x, y, source width), only
+ * the phosphor layouts 0 to 2 kept, negative values clamped before pow().
+ * Input is the picture reduced to the game's own 480 lines (ps_crt_down): 640 wide, or as wide as a wide match.
+ */
+"Texture2D ramp : register(t1); SamplerState rs : register(s1);\n"
+"float3 ramped(float3 c) { float2 k = float2(255.0 / 256.0, 0.5 / 256.0);\n"
+"  return float3(ramp.Sample(rs, float2(c.r * k.x + k.y, 0.5)).r, ramp.Sample(rs, float2(c.g * k.x + k.y, 0.5)).g, ramp.Sample(rs, float2(c.b * k.x + k.y, 0.5)).b); }\n"
+/* down to 480 lines (4 smooth taps a pixel); misc.x = 1: through the game's gamma ramp here */
+"float4 ps_crt_down(QO i) : SV_Target {\n"
+"  float2 d = float2(0.25 / tfactor.w, 0.25 / 480.0);\n"
+"  float3 c = tx.SampleLevel(sm, i.t + float2(-d.x, -d.y), 0).rgb + tx.SampleLevel(sm, i.t + float2(d.x, -d.y), 0).rgb\n"
+"           + tx.SampleLevel(sm, i.t + float2(-d.x, d.y), 0).rgb + tx.SampleLevel(sm, i.t + float2(d.x, d.y), 0).rgb;\n"
+"  c = saturate(c * 0.25); if (misc.x > 0.5) c = ramped(c);\n"
+"  return float4(c, 1); }\n"
+"float gmod(float x, float y) { return x - y * floor(x / y); }\n"
+"float3 mask_weights(float2 coord, float mask_intensity, int layout) {\n"
+"  float on = 1.0, off = 1.0 - mask_intensity;\n"
+"  float3 green = float3(off, on, off), magenta = float3(on, off, on);\n"
+"  float3 aperture = lerp(magenta, green, floor(gmod(coord.x, 2.0)));\n"
+"  if (layout == 1) return aperture;\n"
+"  if (layout == 2) return lerp(aperture, lerp(green, magenta, floor(gmod(coord.x, 2.0))), floor(gmod(coord.y, 2.0)));\n"
+"  return float3(1, 1, 1);\n"
+"}\n"
+"#define TS float2(tfactor.w, 480.0)\n"
+"float4 gin(float4 c, float g) { return pow(max(c, 0.0), g); }\n"
+"float4 ps_crt_hyllian(QO i) : SV_Target {\n"
+"  float4 profile = ops;\n"
+"  float bf = 0.0, cf = ops2.x > 0.5 ? 0.5 : 0.0;\n"
+"  float4 r0 = float4((-bf - 6.0*cf)/6.0, (3.0*bf + 12.0*cf)/6.0, (-3.0*bf - 6.0*cf)/6.0, bf/6.0);\n"
+"  float4 r1 = float4((12.0 - 9.0*bf - 6.0*cf)/6.0, (-18.0 + 12.0*bf + 6.0*cf)/6.0, 0.0, (6.0 - 2.0*bf)/6.0);\n"
+"  float4 r2 = float4(-(12.0 - 9.0*bf - 6.0*cf)/6.0, (18.0 - 15.0*bf - 12.0*cf)/6.0, (3.0*bf + 6.0*cf)/6.0, bf/6.0);\n"
+"  float4 r3 = float4((bf + 6.0*cf)/6.0, -cf, 0.0, 0.0);\n"
+"  float2 dx = float2(1.0 / TS.x, 0.0), dy = float2(0.0, 1.0 / TS.y);\n"
+"  float2 pc = i.t * TS + float2(-0.5, -0.5);\n"
+"  float2 tc = (floor(pc) + float2(0.5, 0.5)) / TS;\n"
+"  float2 fp = frac(pc);\n"
+"  float g = ops2.z;\n"
+"  float4 c00 = gin(tx.SampleLevel(sm, tc - dx, 0), g),       c01 = gin(tx.SampleLevel(sm, tc, 0), g);\n"
+"  float4 c02 = gin(tx.SampleLevel(sm, tc + dx, 0), g),       c03 = gin(tx.SampleLevel(sm, tc + 2.0 * dx, 0), g);\n"
+"  float4 c10 = gin(tx.SampleLevel(sm, tc - dx + dy, 0), g),  c11 = gin(tx.SampleLevel(sm, tc + dy, 0), g);\n"
+"  float4 c12 = gin(tx.SampleLevel(sm, tc + dx + dy, 0), g),  c13 = gin(tx.SampleLevel(sm, tc + 2.0 * dx + dy, 0), g);\n"
+"  float4 v = float4(fp.x * fp.x * fp.x, fp.x * fp.x, fp.x, 1.0);\n"
+"  float4 w = float4(dot(v, r0), dot(v, r1), dot(v, r2), dot(v, r3));\n"
+"  float4 color0 = c00 * w.x + c01 * w.y + c02 * w.z + c03 * w.w;\n"
+"  float4 color1 = c10 * w.x + c11 * w.y + c12 * w.z + c13 * w.w;\n"
+"  float4 aux = color0;\n"
+"  color0 = clamp(color0, min(c01, c02), max(c01, c02));\n"
+"  color0 = lerp(aux, color0, step(0.0, (c00 - c01) * (c02 - c03)));\n"
+"  aux = color1;\n"
+"  color1 = clamp(color1, min(c11, c12), max(c11, c12));\n"
+"  color1 = lerp(aux, color1, step(0.0, (c10 - c11) * (c12 - c13)));\n"
+"  float pos0 = fp.y, pos1 = 1.0 - fp.y;\n"
+"  float4 lum0 = lerp(profile.yyyy, profile.zzzz, color0);\n"
+"  float4 lum1 = lerp(profile.yyyy, profile.zzzz, color1);\n"
+"  float4 d0 = 4.0 * profile.x * pos0 / (lum0 + 0.0000001);\n"
+"  float4 d1 = 4.0 * profile.x * pos1 / (lum1 + 0.0000001);\n"
+"  d0 = exp(-d0 * d0); d1 = exp(-d1 * d1);\n"
+"  float4 c = profile.w * (color0 * d0 + color1 * d1);\n"
+"  c.rgb *= mask_weights(i.p.xy - tfactor.yz, ops2.y, (int)tfactor.x);\n"
+"  c = saturate(pow(max(c, 0.0), 1.0 / ops2.w));\n"
+"  return float4(c.rgb, 1.0);\n"
+"}\n"
+"float weight(float w) { w = min(w, 1.0); w = 1.0 - w * w; return w * w; }\n"
+"float4 vtex(float2 uv) { return pow(max(tx.SampleLevel(sm, uv, 0), 0.0), 2.4); }\n"
+"float4 ps_crt_vga(QO i) : SV_Target {\n"
+"  float2 onex = float2(1.0 / TS.x, 0.0), oney = float2(0.0, 1.0 / TS.y);\n"
+"  float2 coords = i.t * TS;\n"
+"  float2 pcen = floor(coords) + float2(0.5, 0.5);\n"
+"  float2 tco = pcen / TS;\n"
+"  float4 c = vtex(tco);\n"
+"  float dx = coords.x - pcen.x;\n"
+"  float h00 = weight(dx / 0.85);\n"
+"  c *= h00;\n"
+"  float2 co01; if (dx > 0.0) { co01 = onex; dx = 1.0 - dx; } else { co01 = -onex; dx = 1.0 + dx; }\n"
+"  float4 nb = vtex(tco + co01);\n"
+"  float h01 = weight(dx / 0.85);\n"
+"  c = c + nb * h01;\n"
+"  float dy = coords.y - pcen.y;\n"
+"  float v00 = weight(dy / 0.80);\n"
+"  c *= v00;\n"
+"  float2 co10; if (dy > 0.0) { co10 = oney; dy = 1.0 - dy; } else { co10 = -oney; dy = 1.0 + dy; }\n"
+"  nb = vtex(tco + co10);\n"
+"  float v10 = weight(dy / 0.80);\n"
+"  c = c + nb * (v10 * h00);\n"
+"  nb = vtex(tco + co01 + co10);\n"
+"  c = c + nb * (v10 * h01);\n"
+"  float2 mc = i.p.xy - tfactor.yz;\n"
+"  float lum = dot(float3(0.2126, 0.7152, 0.0722), c.rgb);\n"
+"  float eo = floor(gmod(mc.y, 2.0));\n"
+"  float dim = lerp(1.0 - 0.85, 1.0 - 0.80, lum);\n"
+"  c.rgb *= saturate(eo + dim);\n"
+"  c.rgb *= lerp(4.80, 1.40, eo);\n"
+"  float sat = lerp(1.2, 1.03, eo);\n"
+"  float l = length(c);\n"
+"  c.r = pow(c.r + 1e-7, sat); c.g = pow(c.g + 1e-7, sat); c.b = pow(c.b + 1e-7, sat);\n"
+"  c = normalize(c) * l;\n"
+"  c.rgb *= mask_weights(mc, 0.10, 2);\n"
+"  c = pow(max(c, 0.0), 1.0 / 2.62);\n"
+"  return saturate(float4(c.rgb, 1.0));\n"
+"}\n"
+/* the picture through the game's gamma ramp (256 entries, red, green and blue each looked up by its own level) */
+"float4 ps_gamma(QO i) : SV_Target { float4 c = saturate(tx.Sample(sm, i.t)); float2 k = float2(255.0 / 256.0, 0.5 / 256.0);\n"
+"  return float4(ramp.Sample(rs, float2(c.r * k.x + k.y, 0.5)).r, ramp.Sample(rs, float2(c.g * k.x + k.y, 0.5)).g,\n"
+"                ramp.Sample(rs, float2(c.b * k.x + k.y, 0.5)).b, 1.0); }\n"
 /* the 2D layer. The texture holds the game's whole 2D picture, with alpha 1 on the pixels that changed.
    A pixel of the picture is rewritten, whole, when any layer pixel it is mixed from has changed, and it
    gets the smooth mix of all of them. So what the layer has drawn is always the smooth enlargement of the
    game's 2D picture as it is now. (Blending by the smoothed alpha left half-written edges, and a mask of
    the nearest pixel only left stale mixes: both showed as outlines of the mouse pointer where it had been.) */
-"float4 ps_layer(QO i) : SV_Target { float4 c = tx.Sample(sm, i.t); clip(c.a - 0.002); return float4(c.rgb, 1.0); }\n";
+/* the picture brought down to the game's size for it to read (readback). Alpha's lowest bit: the picture's
+   pixels under this game pixel are not all one colour (up to 8x8 looked at). */
+"float4 ps_down(QO i) : SV_Target { float4 c = tx.Sample(sm, i.t); int2 g = int2(i.p.xy);\n"
+"  int2 a = int2(floor(g * misc.xy)), b = int2(ceil((g + 1) * misc.xy)); float3 lo = 1.0, hi = 0.0;\n"
+"  for (int y = 0; y < 8; y++) for (int x = 0; x < 8; x++) { int2 q = a + int2(x, y);\n"
+"    if (q.x < b.x && q.y < b.y) { float3 v = tx.Load(int3(q, 0)).rgb; lo = min(lo, v); hi = max(hi, v); } }\n"
+"  float f = any(hi - lo > 0.6 / 255.0) ? 1.0 : 0.0, al = floor(saturate(c.a) * 255.0 + 0.5);\n"
+"  return float4(c.rgb, (al - fmod(al, 2.0) + f) / 255.0); }\n"
+"float4 ps_layer(QO i) : SV_Target { float4 c = tx.Sample(sm, i.t); clip(c.a - 0.002); return float4(c.rgb, 1.0); }\n"
+"float4 ps_layer_sharp(QO i) : SV_Target { float4 c = tx.Sample(sm, sharp(i.t, misc.z)); clip(c.a - 0.002); return float4(c.rgb, 1.0); }\n";
 
 static void w_hook_mouse(void);
 
@@ -77,6 +245,7 @@ static void w_hook_mouse(void);
    window procedure is replaced (no message involved) and the change is posted to it. */
 constexpr UINT kMsgLayout = WM_APP + 0x2001;
 static WNDPROC g_old_proc;
+static int g_win_placed, g_win_cx, g_win_cy;      /* FullScreen=0: the middle of the window, on the screen */
 
 static LRESULT CALLBACK w_proc(HWND w, UINT msg, WPARAM wp, LPARAM lp)
 {
@@ -98,11 +267,44 @@ static LRESULT CALLBACK w_proc(HWND w, UINT msg, WPARAM wp, LPARAM lp)
             SetWindowLongA(w, GWL_STYLE, (LONG)(WS_POPUP | WS_VISIBLE));
             SetWindowPos(w, HWND_TOP, 0, 0, (int)g_pic.sw, (int)g_pic.sh, SWP_FRAMECHANGED | SWP_SHOWWINDOW | keep);
         } else {
-            RECT rc = { 0, 0, (LONG)g_pic.sw, (LONG)g_pic.sh };
-            AdjustWindowRectEx(&rc, (DWORD)GetWindowLongA(w, GWL_STYLE), FALSE, (DWORD)GetWindowLongA(w, GWL_EXSTYLE));
-            SetWindowPos(w, HWND_TOP, 0, 0, rc.right - rc.left, rc.bottom - rc.top, SWP_NOMOVE | SWP_NOACTIVATE | keep);
+            /* A window (FullScreen=0) has a title bar, so it can be moved (the game's own window has none, and
+               its menus need the clicks inside it). It starts in the middle of the screen; when the game's display
+               changes size (menus, match) it keeps its middle where the player left it (6 Dec 2026). */
+            const DWORD style = WS_CAPTION | WS_VISIBLE;
+            RECT rc = { 0, 0, (LONG)g_pic.sw, (LONG)g_pic.sh }, cr = { 0, 0, 0, 0 };
+            POINT o = { 0, 0 };
+            int cx = GetSystemMetrics(SM_CXSCREEN) / 2, cy = GetSystemMetrics(SM_CYSCREEN) / 2, x, y, ww, wh;
+            int vx = GetSystemMetrics(SM_XVIRTUALSCREEN), vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+            int vr = vx + GetSystemMetrics(SM_CXVIRTUALSCREEN), vb = vy + GetSystemMetrics(SM_CYVIRTUALSCREEN);
+            (void)o; (void)cr;
+            if (g_win_placed) { cx = g_win_cx; cy = g_win_cy; } else { g_win_cx = cx; g_win_cy = cy; g_win_placed = 1; }
+            if ((DWORD)GetWindowLongA(w, GWL_STYLE) != style) SetWindowLongA(w, GWL_STYLE, (LONG)style);
+            AdjustWindowRectEx(&rc, style, FALSE, (DWORD)GetWindowLongA(w, GWL_EXSTYLE));
+            ww = rc.right - rc.left; wh = rc.bottom - rc.top;
+            x = cx - (int)g_pic.sw / 2 + rc.left; y = cy - (int)g_pic.sh / 2 + rc.top;
+            if (x + ww > vr) x = vr - ww;
+            if (y + wh > vb) y = vb - wh;
+            if (x < vx) x = vx;
+            if (y < vy) y = vy;                         /* the title bar stays in reach */
+            SetWindowPos(w, HWND_TOP, x, y, ww, wh, SWP_FRAMECHANGED | SWP_NOACTIVATE | keep);
         }
         return 0;
+    }
+    if (!g_pic.full && g_pic.sw && ((msg >= WM_NCCALCSIZE && msg <= WM_NCACTIVATE) || (msg >= WM_NCMOUSEMOVE && msg <= WM_NCLBUTTONUP) ||
+                                    (msg == WM_SYSCOMMAND && (wp & 0xFFF0) == SC_MOVE))) {
+        /* The window's title bar (FullScreen=0) is Windows' business, not the game's: drawing it, and moving the
+           window by it. DefWindowProcA is found by name, so the import table stays as it was. */
+        typedef LRESULT (WINAPI *def_t)(HWND, UINT, WPARAM, LPARAM);
+        static def_t def;
+        if (!def) { HMODULE u = LoadLibraryA("user32.dll"); def = u ? (def_t)(void *)GetProcAddress(u, "DefWindowProcA") : NULL; }
+        if (def) return def(w, msg, wp, lp);
+    }
+    if (msg == WM_EXITSIZEMOVE && !g_pic.full) {       /* where the player put it: its middle is kept from here on */
+        static LONG said;
+        POINT o = { 0, 0 };
+        RECT cr = { 0, 0, 0, 0 };
+        if (ClientToScreen(w, &o) && GetClientRect(w, &cr) && cr.right > 0) { g_win_cx = o.x + cr.right / 2; g_win_cy = o.y + cr.bottom / 2; }
+        if (!InterlockedExchange(&said, 1)) g_log.line("window: moved by its title bar");
     }
     if (msg == WM_WINDOWPOSCHANGING && lp) {           /* the game asking to be always on top again */
         WINDOWPOS *p = (WINDOWPOS *)lp;
@@ -135,17 +337,51 @@ public:
     ID3D11DeviceContext *ctx_;
     IDXGISwapChain *swap_;
     ID3D11RenderTargetView *swap_v_, *rt_v_, *small_v_;
-    ID3D11Texture2D *rt_, *ds_, *layer_, *stage_, *small_;
+    ID3D11Texture2D *rt_, *rt_res_, *ds_, *layer_, *stage_, *small_;       /* rt_res_: the multisampled target resolved (Msaa) */
+    int scale_ = -1, msaa_ = 1, rt_ms_dirty_;
+    int mipmaps_ = -1, trilinear_ = -1, aniso_ = 0;
+    UINT samples_;                 /* sample count for the next tex() */
     ID3D11ShaderResourceView *rt_srv_, *layer_srv_;
     ID3D11DepthStencilView *ds_v_;
     ID3D11VertexShader *vs_game_, *vs_quad_;
-    ID3D11PixelShader *ps_game_, *ps_quad_, *ps_layer_, *ps_next_;   /* ps_next_: for the next r_quad only */
+    ID3D11PixelShader *ps_game_, *ps_game_z_, *ps_opaque_, *ps_quad_, *ps_layer_, *ps_next_;   /* ps_next_: for the next r_quad only */
+    ID3D11PixelShader *ps_crt_down_, *ps_crt_hyllian_, *ps_crt_vga_;
+    ID3D11Texture2D *crt_tex_;
+    ID3D11RenderTargetView *crt_v_;
+    ID3D11ShaderResourceView *crt_srv_;
+    DWORD crt_w_;
+    int crt_ = -1, crt_vga_, crt_said_;        /* [ddraw] CRT: 0 off, 1 auto, 2 sharp, 3 soft; auto at two lines a game line */
+    ID3D11PixelShader *ps_gamma_, *ps_edge_, *ps_sharp_, *ps_layer_sharp_, *ps_down_;
+    DWORD *edge_idx_, edge_n_, edge_cap_; LONG edge_total_; int edges_ = -1;      /* see readback */
+    ID3D11Texture2D *post_[2];                 /* two pictures of the target's size for the passes on the 3D */
+    ID3D11RenderTargetView *post_v_[2];
+    ID3D11ShaderResourceView *post_srv_[2];
+    int sharpen_ = -1, edge_aa_ = 0, deband_ = 0, post_done_, post_off_, post_said_;   /* [ddraw] Sharpen, Fxaa, Deband; done for this frame */
+    DWORD post_frames_;
+    volatile LONG flat_draws_, post_runs_;
+    ID3D11Texture2D *ramp_tex_;
+    ID3D11ShaderResourceView *ramp_srv_;
+    WORD ramp_mid_;
+    WORD ramp_[3][256];            /* the gamma ramp the game last set (identity until it does) */
+    int ramp_on_, ramp_dirty_;     /* the ramp is not the identity; the texture is behind the table */
     ID3D11InputLayout *il_;
     ID3D11Buffer *vb_, *ib_, *cb_;
+    UINT vb_at_ = 0xFFFFFFFFu, ib_at_ = 0xFFFFFFFFu;   /* where the next draw's vertices and indices go (see draw) */
+    int draw_ring_ = -1;
     ID3D11BlendState *bs_off_, *bs_alpha_, *bs_game_;
     ID3D11DepthStencilState *dss_off_, *dss_game_;
     ID3D11RasterizerState *rs_, *rs_cw_, *rs_ccw_;
-    ID3D11SamplerState *samp_point_, *samp_linear_, *samp_game_;
+    ID3D11SamplerState *samp_point_, *samp_linear_, *samp_game_, *samp_2d_;
+    /* A frame the game holds (FullResHeld, see held_capture) */
+    enum { kHeld = 256 };
+    ID3D11Texture2D *held_tex_;
+    ID3D11RenderTargetView *held_v_;
+    DWORD *held_rgb_, held_w_, held_h_;
+    LONG held_frame_;
+    int held_on_ = -1, held_valid_, held_match_;
+    int depth32_ = -1, shadow_test_ = 0;       /* [ddraw] DepthBits=32; Debug ShadowTest=1 */
+    int sharp_draws_ = -1;
+    int scaling_ = -1;                         /* [ddraw] Scaling: 0 standard, 1 sharp, 2 integer */
     DWORD *wide_;              /* a frame's worth of 32-bit pixels for uploads */
     int d3d_failed_, rt_changed_;
     volatile LONG draws_, readbacks_, layer_uploads_, dxt_textures_;
@@ -182,7 +418,7 @@ public:
     {
         D3D11_TEXTURE2D_DESC d;
         memset(&d, 0, sizeof d);
-        d.Width = w; d.Height = h; d.MipLevels = 1; d.ArraySize = 1; d.Format = fmt; d.SampleDesc.Count = 1;
+        d.Width = w; d.Height = h; d.MipLevels = 1; d.ArraySize = 1; d.Format = fmt; d.SampleDesc.Count = samples_ ? samples_ : 1;
         d.Usage = usage; d.BindFlags = bind; d.CPUAccessFlags = cpu;
         return SUCCEEDED(ID3D11Device_CreateTexture2D(dev_, &d, NULL, out));
     }
@@ -211,11 +447,151 @@ public:
         g_pic.full = (int)g_settings.get_int("FullScreen", 1);
         if (g_pic.full) { g_pic.sw = (DWORD)GetSystemMetrics(SM_CXSCREEN); g_pic.sh = (DWORD)GetSystemMetrics(SM_CYSCREEN); }
         else { g_pic.sw = w; g_pic.sh = h; }
-        g_pic.rh = g_pic.sh; g_pic.rw = g_pic.sh * 4 / 3;
-        if (g_pic.rw > g_pic.sw) { g_pic.rw = g_pic.sw; g_pic.rh = g_pic.sw * 3 / 4; }
+        if (w * 3 > h * 4) {            /* a wide game display (widescreen match): the largest picture of its shape */
+            g_pic.rw = g_pic.sw; g_pic.rh = (DWORD)((ULONGLONG)g_pic.sw * h / w);
+            if (g_pic.rh > g_pic.sh) { g_pic.rh = g_pic.sh; g_pic.rw = (DWORD)((ULONGLONG)g_pic.sh * w / h); }
+            if (g_pic.sw - g_pic.rw <= 2) g_pic.rw = g_pic.sw;          /* rounding of the game's width: fill the screen */
+            if (g_pic.sh - g_pic.rh <= 2) g_pic.rh = g_pic.sh;
+        } else {                        /* everything else is shown 4:3, as the game's menus are made */
+            g_pic.rh = g_pic.sh; g_pic.rw = g_pic.sh * 4 / 3;
+            if (g_pic.rw > g_pic.sw) { g_pic.rw = g_pic.sw; g_pic.rh = g_pic.sw * 3 / 4; }
+        }
+        /* [ddraw] Scaling: how the game's 2D art (menus, the score and the other match overlays) is enlarged.
+           standard = smoothly, as 0.2.0; sharp = each pixel of the art a sharp block with only its rim smoothed;
+           integer = as sharp, and the picture is the largest whole multiple of 480 lines that fits the screen
+           (1080 lines: 960; 1440: 1440; 2160: 1920), so every pixel of the art covers the same whole number of
+           screen pixels. */
+        if (scaling_ < 0) {
+            char t[16];
+            t[0] = 0;
+            if (!g_core) g_core = core_link_find();
+            if (g_core && g_core->size >= sizeof(CoreLink) && g_core->ddraw_text) g_core->ddraw_text("Scaling", "standard", t, sizeof t);
+            scaling_ = (t[0] | 0x20) == 's' && (t[1] | 0x20) == 'h' ? 1 : (t[0] | 0x20) == 'i' ? 2 : 0;
+            g_log.line("2D scaling: %s", scaling_ == 1 ? "sharp" : scaling_ == 2 ? "integer" : "standard");
+        }
+        if (crt_ < 0) {
+            char t[16];
+            t[0] = 0;
+            if (g_core && g_core->size >= sizeof(CoreLink) && g_core->ddraw_text) g_core->ddraw_text("CRT", "off", t, sizeof t);
+            crt_ = (t[0] | 0x20) == 'a' ? 1 : (t[0] | 0x20) == 's' ? ((t[1] | 0x20) == 'h' ? 2 : 3) : 0;
+            g_log.line("CRT filter: %s", crt_ == 1 ? "auto" : crt_ == 2 ? "sharp" : crt_ == 3 ? "soft" : "off");
+        }
+        /* CRT=auto picks as DOSBox does by height: from three screen lines a game line up, crt-hyllian over the
+           whole picture; from two, the VGA look at exactly two lines a game line (a picture of 960 lines in the
+           middle); below that, crt-hyllian */
+        crt_w_ = w * 3 > h * 4 ? (DWORD)(((ULONGLONG)480 * g_pic.rw / g_pic.rh + 1) & ~1u) : 640;
+        crt_vga_ = crt_ == 1 && g_pic.rh < 1440 && g_pic.rh >= 960 && 2 * crt_w_ <= g_pic.sw;
+        if (crt_vga_) { g_pic.rh = 960; g_pic.rw = 2 * crt_w_; }
+        if (g_core && g_core->size >= sizeof(CoreLink)) g_core->crt_now = crt_;
+        if (scaling_ == 2 && g_pic.rh >= 480 && !crt_) {
+            DWORD n = g_pic.rh / 480, rw0 = g_pic.rw, rh0 = g_pic.rh;
+            g_pic.rh = n * 480; g_pic.rw = (DWORD)((ULONGLONG)rw0 * g_pic.rh / rh0 + 1) & ~1u;
+        }
         g_pic.px = (int)(g_pic.sw - g_pic.rw) / 2; g_pic.py = (int)(g_pic.sh - g_pic.rh) / 2;
+        /* The render target. A game display 480 lines high (the game's own default, and its menus) is drawn at
+           the picture's size, as 0.2.0 did; any other size chosen in the game's menu is drawn at that size
+           (B17, option a). [ddraw] RenderScale=100 (per cent, 50 to 400) multiplies either; Msaa=0, 2, 4 or 8. */
+        if (scale_ < 0) {
+            scale_ = (int)g_settings.get_int("RenderScale", 100); if (scale_ < 50 || scale_ > 400) scale_ = 100;
+            msaa_ = (int)g_settings.get_int("Msaa", 4); if (msaa_ != 2 && msaa_ != 4 && msaa_ != 8) msaa_ = 1;
+        }
+        g_pic.tw = h == 480 ? g_pic.rw : w; g_pic.th = h == 480 ? g_pic.rh : h;
+        g_pic.tw = g_pic.tw * (DWORD)scale_ / 100; g_pic.th = g_pic.th * (DWORD)scale_ / 100;
+        while (g_pic.tw > 8192 || g_pic.th > 8192) { g_pic.tw /= 2; g_pic.th /= 2; }
+        if (!g_core) g_core = core_link_find();
+        /* the screen's shape, for the core's widescreen matches: in a window too, so a match there is as wide as full screen */
+        if (g_core) { g_core->screen_w = (LONG)GetSystemMetrics(SM_CXSCREEN); g_core->screen_h = (LONG)GetSystemMetrics(SM_CYSCREEN); }
         if (!g_old_proc) g_old_proc = (WNDPROC)(LONG_PTR)SetWindowLongA(g_disp.wnd, GWL_WNDPROC, (LONG)(LONG_PTR)w_proc);
         PostMessageA(g_disp.wnd, kMsgLayout, 0, 0);
+    }
+
+    /* everything whose size follows the game's display or the picture: made at the start and again at a change of display */
+    int targets(DWORD w, DWORD h)
+    {
+        int ok = 1;
+        wide_ = (DWORD *)zalloc((size_t)w * h * 4);
+        if (msaa_ > 1) {               /* as many samples as asked, or as the card gives for this format */
+            UINT q = 0;
+            while (msaa_ > 1 && (FAILED(ID3D11Device_CheckMultisampleQualityLevels(dev_, DXGI_FORMAT_B8G8R8A8_UNORM, (UINT)msaa_, &q)) || !q)) msaa_ /= 2;
+        }
+        samples_ = (UINT)msaa_;
+        ok &= tex(g_pic.tw, g_pic.th, DXGI_FORMAT_B8G8R8A8_UNORM, D3D11_BIND_RENDER_TARGET | (msaa_ > 1 ? 0 : D3D11_BIND_SHADER_RESOURCE), D3D11_USAGE_DEFAULT, 0, &rt_);
+        /* A 16-bit depth buffer, as the game asks for and was written for. Its player shadows are drawn at one
+           fixed depth (65534 of 65535) with "draw where the depth is not equal" and depth writing on, so that each
+           pixel of a shadow is darkened once however many of its triangles cover it. That needs the same number
+           to come out for every triangle, which 16 bits give and 24 do not (lines all through the shadows). */
+        /* [ddraw] DepthBits=32: a 32-bit floating-point depth buffer, for far surfaces that flicker against each
+           other. The shadows then get their one depth written exactly (ps_game_z). 16 is the default. */
+        if (depth32_ < 0) {
+            depth32_ = g_settings.get_int("DepthBits", 16) == 32;
+            shadow_test_ = NBA2001_DEBUG && g_settings.get_int("ShadowTest", 0);
+            g_log.line("depth buffer: %d bits", depth32_ ? 32 : 16);
+        }
+        ok &= tex(g_pic.tw, g_pic.th, depth32_ ? DXGI_FORMAT_D32_FLOAT : DXGI_FORMAT_D16_UNORM, D3D11_BIND_DEPTH_STENCIL, D3D11_USAGE_DEFAULT, 0, &ds_);
+        samples_ = 1;
+        if (msaa_ > 1) ok &= tex(g_pic.tw, g_pic.th, DXGI_FORMAT_B8G8R8A8_UNORM, D3D11_BIND_SHADER_RESOURCE, D3D11_USAGE_DEFAULT, 0, &rt_res_);
+        ok &= tex(w, h, DXGI_FORMAT_B8G8R8A8_UNORM, D3D11_BIND_RENDER_TARGET, D3D11_USAGE_DEFAULT, 0, &small_);
+        ok &= tex(w, h, DXGI_FORMAT_B8G8R8A8_UNORM, D3D11_BIND_SHADER_RESOURCE, D3D11_USAGE_DEFAULT, 0, &layer_);
+        ok &= tex(w, h, DXGI_FORMAT_B8G8R8A8_UNORM, 0, D3D11_USAGE_STAGING, D3D11_CPU_ACCESS_READ, &stage_);
+        if (!ok) return 0;
+        ok &= SUCCEEDED(ID3D11Device_CreateRenderTargetView(dev_, (ID3D11Resource *)rt_, NULL, &rt_v_));
+        ok &= SUCCEEDED(ID3D11Device_CreateRenderTargetView(dev_, (ID3D11Resource *)small_, NULL, &small_v_));
+        ok &= SUCCEEDED(ID3D11Device_CreateShaderResourceView(dev_, (ID3D11Resource *)(rt_res_ ? rt_res_ : rt_), NULL, &rt_srv_));
+        ok &= SUCCEEDED(ID3D11Device_CreateShaderResourceView(dev_, (ID3D11Resource *)layer_, NULL, &layer_srv_));
+        ok &= SUCCEEDED(ID3D11Device_CreateDepthStencilView(dev_, (ID3D11Resource *)ds_, NULL, &ds_v_));
+        rt_ms_dirty_ = 1;
+        if (sharpen_ < 0) {
+            sharpen_ = (int)g_settings.get_int("Sharpen", 0); if (sharpen_ < 0 || sharpen_ > 100) sharpen_ = 0;
+            edge_aa_ = (int)g_settings.get_int("Fxaa", 0) != 0; deband_ = (int)g_settings.get_int("Deband", 0) != 0;
+            g_log.line("on the 3D of a match: Fxaa=%d Sharpen=%d Deband=%d", edge_aa_, sharpen_, deband_);
+        }
+        for (int i = 0; ok && i < 2 && (sharpen_ || edge_aa_ || deband_); i++) {
+            ok &= tex(g_pic.tw, g_pic.th, DXGI_FORMAT_B8G8R8A8_UNORM, D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE, D3D11_USAGE_DEFAULT, 0, &post_[i]);
+            if (ok) ok &= SUCCEEDED(ID3D11Device_CreateRenderTargetView(dev_, (ID3D11Resource *)post_[i], NULL, &post_v_[i]));
+            if (ok) ok &= SUCCEEDED(ID3D11Device_CreateShaderResourceView(dev_, (ID3D11Resource *)post_[i], NULL, &post_srv_[i]));
+        }
+        return ok;
+    }
+
+    /* the game changed its display (menus 640x480, a match in the details' size): the same window, new targets */
+    int resize(DWORD w, DWORD h)
+    {
+        float black[4] = { 0, 0, 0, 1 };
+        ID3D11DeviceContext_OMSetRenderTargets(ctx_, 0, NULL, NULL);
+        ID3D11DeviceContext_Flush(ctx_);
+#define DROP(T, p) do { if (p) { T##_Release(p); p = NULL; } } while (0)
+        DROP(ID3D11RenderTargetView, rt_v_); DROP(ID3D11RenderTargetView, small_v_); DROP(ID3D11ShaderResourceView, rt_srv_);
+        DROP(ID3D11ShaderResourceView, layer_srv_); DROP(ID3D11DepthStencilView, ds_v_);
+        DROP(ID3D11Texture2D, rt_); DROP(ID3D11Texture2D, rt_res_); DROP(ID3D11Texture2D, ds_); DROP(ID3D11Texture2D, small_); DROP(ID3D11Texture2D, layer_); DROP(ID3D11Texture2D, stage_);
+        DROP(ID3D11Texture2D, shot_tex_);
+        DROP(ID3D11RenderTargetView, crt_v_); DROP(ID3D11ShaderResourceView, crt_srv_); DROP(ID3D11Texture2D, crt_tex_);
+        DROP(ID3D11RenderTargetView, held_v_); DROP(ID3D11Texture2D, held_tex_); held_valid_ = 0;
+        for (int i = 0; i < 2; i++) { DROP(ID3D11RenderTargetView, post_v_[i]); DROP(ID3D11ShaderResourceView, post_srv_[i]); DROP(ID3D11Texture2D, post_[i]); }
+#undef DROP
+        if (wide_) { HeapFree(GetProcessHeap(), 0, wide_); wide_ = NULL; }
+        layout(w, h);
+        {   /* In a window (FullScreen=0) the window takes the new size, and the picture shown must too: it kept the
+               menus' 640x480, so a match showed its top left corner enlarged (a test PC, 6 Dec 2026). */
+            DXGI_SWAP_CHAIN_DESC sd;
+            if (SUCCEEDED(IDXGISwapChain_GetDesc(swap_, &sd)) && (sd.BufferDesc.Width != g_pic.sw || sd.BufferDesc.Height != g_pic.sh)) {
+                ID3D11Texture2D *bb = NULL;
+                HRESULT hr;
+                if (swap_v_) { ID3D11RenderTargetView_Release(swap_v_); swap_v_ = NULL; }
+                hr = IDXGISwapChain_ResizeBuffers(swap_, 0, g_pic.sw, g_pic.sh, DXGI_FORMAT_UNKNOWN, 0);
+                if (SUCCEEDED(IDXGISwapChain_GetBuffer(swap_, 0, IID_ID3D11Texture2D, (void **)&bb)) && bb) {
+                    ID3D11Device_CreateRenderTargetView(dev_, (ID3D11Resource *)bb, NULL, &swap_v_);
+                    ID3D11Texture2D_Release(bb);
+                }
+                g_log.line("window: the picture shown is now %lux%lu (was %ux%u)%s", g_pic.sw, g_pic.sh, sd.BufferDesc.Width, sd.BufferDesc.Height, FAILED(hr) ? ": the change failed" : "");
+                if (!swap_v_) { g_log.line("Direct3D 11: no picture to show after the change"); d3d_failed_ = 1; return 0; }
+            }
+        }
+        if (!targets(w, h)) { g_log.line("Direct3D 11: targets for %lux%lu failed", w, h); d3d_failed_ = 1; return 0; }
+        ID3D11DeviceContext_ClearRenderTargetView(ctx_, rt_v_, black);
+        ID3D11DeviceContext_ClearDepthStencilView(ctx_, ds_v_, D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL, 1.0f, 0);
+        st_.blend_dirty = st_.depth_dirty = st_.samp_dirty = 1;
+        g_log.line("display change: game %lux%lu, picture %lux%lu at (%d,%d), render target %lux%lu, %d sample%s", w, h, g_pic.rw, g_pic.rh, g_pic.px, g_pic.py, g_pic.tw, g_pic.th, msaa_, msaa_ > 1 ? "s" : "");
+        return 1;
     }
 
     int start(DWORD w, DWORD h)
@@ -241,7 +617,7 @@ public:
         HRESULT hr;
         int ok = 1;
         if (d3d_failed_ || !g_disp.wnd) return 0;
-        if (dev_) return g_pic.gw == w && g_pic.gh == h;       /* one display size per session for now */
+        if (dev_) return (g_pic.gw == w && g_pic.gh == h) || resize(w, h);
         d3d_failed_ = 1;                                /* until everything below has worked */
         layout(w, h);
         d3d = LoadLibraryA("d3d11.dll");
@@ -257,31 +633,30 @@ public:
         sd.Windowed = TRUE;
         hr = create(NULL, D3D_DRIVER_TYPE_HARDWARE, NULL, 0, NULL, 0, D3D11_SDK_VERSION, &sd, &swap_, &dev_, &fl, &ctx_);
         if (FAILED(hr)) { g_log.line("Direct3D 11: device and swap chain failed, 0x%08lx", (unsigned long)hr); dev_ = NULL; return 0; }
-        wide_ = (DWORD *)zalloc((size_t)w * h * 4);
         if (FAILED(IDXGISwapChain_GetBuffer(swap_, 0, IID_ID3D11Texture2D, (void **)bb.out()))) return 0;
         ok &= SUCCEEDED(ID3D11Device_CreateRenderTargetView(dev_, (ID3D11Resource *)bb.get(), NULL, &swap_v_));
-        ok &= tex(g_pic.rw, g_pic.rh, DXGI_FORMAT_B8G8R8A8_UNORM, D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE, D3D11_USAGE_DEFAULT, 0, &rt_);
-        /* A 16-bit depth buffer, as the game asks for and was written for. Its player shadows are drawn at one
-           fixed depth (65534 of 65535) with "draw where the depth is not equal" and depth writing on, so that each
-           pixel of a shadow is darkened once however many of its triangles cover it. That needs the same number
-           to come out for every triangle, which 16 bits give and 24 do not (lines all through the shadows). */
-        ok &= tex(g_pic.rw, g_pic.rh, DXGI_FORMAT_D16_UNORM, D3D11_BIND_DEPTH_STENCIL, D3D11_USAGE_DEFAULT, 0, &ds_);
-        ok &= tex(w, h, DXGI_FORMAT_B8G8R8A8_UNORM, D3D11_BIND_RENDER_TARGET, D3D11_USAGE_DEFAULT, 0, &small_);
-        ok &= tex(w, h, DXGI_FORMAT_B8G8R8A8_UNORM, D3D11_BIND_SHADER_RESOURCE, D3D11_USAGE_DEFAULT, 0, &layer_);
-        ok &= tex(w, h, DXGI_FORMAT_B8G8R8A8_UNORM, 0, D3D11_USAGE_STAGING, D3D11_CPU_ACCESS_READ, &stage_);
+        ok &= targets(w, h);
         if (!ok) { g_log.line("Direct3D 11: textures failed"); return 0; }
-        ok &= SUCCEEDED(ID3D11Device_CreateRenderTargetView(dev_, (ID3D11Resource *)rt_, NULL, &rt_v_));
-        ok &= SUCCEEDED(ID3D11Device_CreateRenderTargetView(dev_, (ID3D11Resource *)small_, NULL, &small_v_));
-        ok &= SUCCEEDED(ID3D11Device_CreateShaderResourceView(dev_, (ID3D11Resource *)rt_, NULL, &rt_srv_));
-        ok &= SUCCEEDED(ID3D11Device_CreateShaderResourceView(dev_, (ID3D11Resource *)layer_, NULL, &layer_srv_));
-        ok &= SUCCEEDED(ID3D11Device_CreateDepthStencilView(dev_, (ID3D11Resource *)ds_, NULL, &ds_v_));
         if ((b = compile("vs_game", "vs_4_0")) != NULL) {
             ok &= SUCCEEDED(ID3D11Device_CreateVertexShader(dev_, ID3D10Blob_GetBufferPointer(b), ID3D10Blob_GetBufferSize(b), NULL, &vs_game_));
             ok &= SUCCEEDED(ID3D11Device_CreateInputLayout(dev_, il, 4, ID3D10Blob_GetBufferPointer(b), ID3D10Blob_GetBufferSize(b), &il_));
         } else ok = 0;
         if ((b = compile("vs_quad", "vs_4_0")) != NULL) ok &= SUCCEEDED(ID3D11Device_CreateVertexShader(dev_, ID3D10Blob_GetBufferPointer(b), ID3D10Blob_GetBufferSize(b), NULL, &vs_quad_)); else ok = 0;
         if ((b = compile("ps_game", "ps_4_0")) != NULL) ok &= SUCCEEDED(ID3D11Device_CreatePixelShader(dev_, ID3D10Blob_GetBufferPointer(b), ID3D10Blob_GetBufferSize(b), NULL, &ps_game_)); else ok = 0;
+        if ((b = compile("ps_opaque", "ps_4_0")) != NULL) ok &= SUCCEEDED(ID3D11Device_CreatePixelShader(dev_, ID3D10Blob_GetBufferPointer(b), ID3D10Blob_GetBufferSize(b), NULL, &ps_opaque_)); else ok = 0;
+        if ((b = compile("ps_game_z", "ps_4_0")) != NULL) ok &= SUCCEEDED(ID3D11Device_CreatePixelShader(dev_, ID3D10Blob_GetBufferPointer(b), ID3D10Blob_GetBufferSize(b), NULL, &ps_game_z_)); else ok = 0;
         if ((b = compile("ps_quad", "ps_4_0")) != NULL) ok &= SUCCEEDED(ID3D11Device_CreatePixelShader(dev_, ID3D10Blob_GetBufferPointer(b), ID3D10Blob_GetBufferSize(b), NULL, &ps_quad_)); else ok = 0;
+        if ((b = compile("ps_layer_sharp", "ps_4_0")) != NULL) ok &= SUCCEEDED(ID3D11Device_CreatePixelShader(dev_, ID3D10Blob_GetBufferPointer(b), ID3D10Blob_GetBufferSize(b), NULL, &ps_layer_sharp_)); else ok = 0;
+        if ((b = compile("ps_down", "ps_4_0")) != NULL) ID3D11Device_CreatePixelShader(dev_, ID3D10Blob_GetBufferPointer(b), ID3D10Blob_GetBufferSize(b), NULL, &ps_down_);
+        /* the CRT filter is an extra: if its shaders do not compile, it is off */
+        if ((b = compile("ps_crt_down", "ps_4_0")) != NULL) ID3D11Device_CreatePixelShader(dev_, ID3D10Blob_GetBufferPointer(b), ID3D10Blob_GetBufferSize(b), NULL, &ps_crt_down_);
+        if ((b = compile("ps_crt_hyllian", "ps_4_0")) != NULL) ID3D11Device_CreatePixelShader(dev_, ID3D10Blob_GetBufferPointer(b), ID3D10Blob_GetBufferSize(b), NULL, &ps_crt_hyllian_);
+        if ((b = compile("ps_crt_vga", "ps_4_0")) != NULL) ID3D11Device_CreatePixelShader(dev_, ID3D10Blob_GetBufferPointer(b), ID3D10Blob_GetBufferSize(b), NULL, &ps_crt_vga_);
+        if ((b = compile("ps_edge", "ps_4_0")) != NULL) ok &= SUCCEEDED(ID3D11Device_CreatePixelShader(dev_, ID3D10Blob_GetBufferPointer(b), ID3D10Blob_GetBufferSize(b), NULL, &ps_edge_)); else ok = 0;
+        if ((b = compile("ps_sharp", "ps_4_0")) != NULL) ok &= SUCCEEDED(ID3D11Device_CreatePixelShader(dev_, ID3D10Blob_GetBufferPointer(b), ID3D10Blob_GetBufferSize(b), NULL, &ps_sharp_)); else ok = 0;
+        if ((b = compile("ps_gamma", "ps_4_0")) != NULL) ok &= SUCCEEDED(ID3D11Device_CreatePixelShader(dev_, ID3D10Blob_GetBufferPointer(b), ID3D10Blob_GetBufferSize(b), NULL, &ps_gamma_)); else ok = 0;
+        ok &= tex(256, 1, DXGI_FORMAT_R16G16B16A16_UNORM, D3D11_BIND_SHADER_RESOURCE, D3D11_USAGE_DYNAMIC, D3D11_CPU_ACCESS_WRITE, &ramp_tex_);
+        if (ok) ok &= SUCCEEDED(ID3D11Device_CreateShaderResourceView(dev_, (ID3D11Resource *)ramp_tex_, NULL, &ramp_srv_));
         if ((b = compile("ps_layer", "ps_4_0")) != NULL) ok &= SUCCEEDED(ID3D11Device_CreatePixelShader(dev_, ID3D10Blob_GetBufferPointer(b), ID3D10Blob_GetBufferSize(b), NULL, &ps_layer_)); else ok = 0;
         if (!ok) { g_log.line("Direct3D 11: views or shaders failed"); return 0; }
         memset(&bd, 0, sizeof bd);
@@ -290,6 +665,7 @@ public:
         ok &= SUCCEEDED(ID3D11Device_CreateBuffer(dev_, &bd, NULL, &vb_));
         bd.ByteWidth = kMaxIndices * 2; bd.BindFlags = D3D11_BIND_INDEX_BUFFER;
         ok &= SUCCEEDED(ID3D11Device_CreateBuffer(dev_, &bd, NULL, &ib_));
+        vb_at_ = ib_at_ = 0xFFFFFFFFu;                  /* the first draw into new buffers throws away */
         bd.ByteWidth = 80; bd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
         ok &= SUCCEEDED(ID3D11Device_CreateBuffer(dev_, &bd, NULL, &cb_));
         memset(&bl, 0, sizeof bl);
@@ -331,6 +707,7 @@ public:
         w_hook_mouse();
         g_log.line("Direct3D 11: feature level 0x%x; game %lux%lu, %s %lux%lu, picture and render target %lux%lu at (%d,%d)", (unsigned)fl, w, h,
            g_pic.full ? "borderless window over the desktop" : "window", g_pic.sw, g_pic.sh, g_pic.rw, g_pic.rh, g_pic.px, g_pic.py);
+        g_log.line("render target %lux%lu (RenderScale %d), %d sample%s", g_pic.tw, g_pic.th, scale_, msaa_, msaa_ > 1 ? "s (Msaa)" : "");
         return 1;
     }
 
@@ -351,8 +728,8 @@ public:
     {
         D3D11_RECT sc;
         if (clip_w_ <= 0 || clip_h_ <= 0 || !g_pic.gw || !g_pic.gh) return;
-        sc.left = (LONG)((double)clip_x_ * g_pic.rw / g_pic.gw + 0.5); sc.top = (LONG)((double)clip_y_ * g_pic.rh / g_pic.gh + 0.5);
-        sc.right = (LONG)((double)(clip_x_ + clip_w_) * g_pic.rw / g_pic.gw + 0.5); sc.bottom = (LONG)((double)(clip_y_ + clip_h_) * g_pic.rh / g_pic.gh + 0.5);
+        sc.left = (LONG)((double)clip_x_ * g_pic.tw / g_pic.gw + 0.5); sc.top = (LONG)((double)clip_y_ * g_pic.th / g_pic.gh + 0.5);
+        sc.right = (LONG)((double)(clip_x_ + clip_w_) * g_pic.tw / g_pic.gw + 0.5); sc.bottom = (LONG)((double)(clip_y_ + clip_h_) * g_pic.th / g_pic.gh + 0.5);
         ID3D11DeviceContext_RSSetScissorRects(ctx_, 1, &sc);
     }
 
@@ -409,18 +786,20 @@ public:
         GetLocalTime(&t);
         _snprintf(path, sizeof path, "%sscreenshots\\nba2001_%04u%02u%02u_%02u%02u%02u_%03d.bmp", g_dir, t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond, ++shot_count_);
         f = CreateFileA(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-        line = (BYTE *)zalloc(row);
+        /* the whole file is put together in memory and written in one go: written a row at a time, a 3840x2160
+           picture held the game up for 1.4 s on a test PC (2,160 small writes to a slow drive) */
+        line = (BYTE *)zalloc(sizeof fh + sizeof ih + (size_t)row * g_pic.rh);
         if (f != INVALID_HANDLE_VALUE && line) {
+            BYTE *out = line + sizeof fh + sizeof ih;
             memset(&fh, 0, sizeof fh); memset(&ih, 0, sizeof ih);
             fh.bfType = 0x4D42; fh.bfOffBits = sizeof fh + sizeof ih; fh.bfSize = fh.bfOffBits + row * g_pic.rh;
             ih.biSize = sizeof ih; ih.biWidth = (LONG)g_pic.rw; ih.biHeight = (LONG)g_pic.rh; ih.biPlanes = 1; ih.biBitCount = 24; ih.biSizeImage = row * g_pic.rh;
-            WriteFile(f, &fh, sizeof fh, &wr, NULL);
-            WriteFile(f, &ih, sizeof ih, &wr, NULL);
-            for (y = (int)g_pic.rh - 1; y >= 0; y--) {                    /* a BMP runs bottom to top */
+            memcpy(line, &fh, sizeof fh); memcpy(line + sizeof fh, &ih, sizeof ih);
+            for (y = (int)g_pic.rh - 1; y >= 0; y--, out += row) {        /* a BMP runs bottom to top */
                 const BYTE *in = (const BYTE *)m.pData + (size_t)y * m.RowPitch;
-                for (x = 0; x < g_pic.rw; x++) { line[x * 3] = in[x * 4]; line[x * 3 + 1] = in[x * 4 + 1]; line[x * 3 + 2] = in[x * 4 + 2]; }
-                WriteFile(f, line, row, &wr, NULL);
+                for (x = 0; x < g_pic.rw; x++) { out[x * 3] = in[x * 4]; out[x * 3 + 1] = in[x * 4 + 1]; out[x * 3 + 2] = in[x * 4 + 2]; }
             }
+            WriteFile(f, line, fh.bfSize, &wr, NULL);
             g_log.line("screenshot: %s (%lux%lu)", path, g_pic.rw, g_pic.rh);
         } else g_log.line("screenshot: could not write %s (error %lu)", path, GetLastError());
         if (f != INVALID_HANDLE_VALUE) CloseHandle(f);
@@ -474,6 +853,30 @@ public:
         down = front && fps_key_ && (GetAsyncKeyState(VK_F11) & 0x8000) && (GetAsyncKeyState(VK_CONTROL) & 0x8000);
         if (down && !fps_down_) { fps_on_ = !fps_on_; g_log.line("frame rate display: %s", fps_on_ ? "on" : "off"); }
         fps_down_ = down;
+        if (NBA2001_DEBUG) {                 /* Debug test aid (Release 4): Ctrl+F10 switches the frame rate limit between 60 and 120 */
+            static int cap_down;
+            down = front && (GetAsyncKeyState(VK_F10) & 0x8000) && (GetAsyncKeyState(VK_CONTROL) & 0x8000);
+            if (down && !cap_down && max_fps_ >= 0) { max_fps_ = max_fps_ == 60 ? 120 : 60; g_log.line("frame rate limit: now %d a second (Ctrl+F10)", max_fps_); }
+            cap_down = down;
+            {                                /* Ctrl+F8: the passes on the 3D (Fxaa, Sharpen, Deband) off and on again, to compare */
+                static int post_down;
+                down = front && (GetAsyncKeyState(VK_F8) & 0x8000) && (GetAsyncKeyState(VK_CONTROL) & 0x8000);
+                if (down && !post_down) { post_off_ = !post_off_; g_log.line("passes on the 3D: %s (Ctrl+F8)", post_off_ ? "off" : "as set"); }
+                post_down = down;
+            }
+            if (g_core && g_core->size >= sizeof(CoreLink)) {    /* Ctrl+F7: the CRT filter off / auto, as the pad's right stick button */
+                static int crt_down;
+                down = front && (GetAsyncKeyState(VK_F7) & 0x8000) && (GetAsyncKeyState(VK_CONTROL) & 0x8000);
+                if (down && !crt_down) g_core->crt_want = crt_ > 0 ? 0 : 1;
+                crt_down = down;
+            }
+            if (g_core && g_core->pace_key) {    /* Ctrl+F9: the core's pacing modes; the number shown is then mode x 1000 + frames a second */
+                static int pace_down;
+                down = front && (GetAsyncKeyState(VK_F9) & 0x8000) && (GetAsyncKeyState(VK_CONTROL) & 0x8000);
+                if (down && !pace_down) g_core->pace_key();
+                pace_down = down;
+            }
+        }
         {   /* once a minute (every 10 s with [ddraw] TimeLog=1), where things stand */
             static DWORD last, frames0, every;
             if (!last) { last = now; frames0 = (DWORD)g_disp.frames; every = g_settings.get_int("TimeLog", 0) ? 10000 : 60000; }
@@ -485,14 +888,15 @@ public:
                     n += _snprintf(tl + n, sizeof tl - n, "; %s %ld, %.0f ms, max %.1f", g_tm_name[i], g_tm_calls[i], g_tm_ms[i], g_tm_max[i]);
                     g_tm_calls[i] = 0; g_tm_ms[i] = 0; g_tm_max[i] = 0;
                 }
-                g_log.line("status: %lu frames in the last %lu s, %ld draw calls, %ld read-backs, surfaces made %ld, freed %ld, in use %ld%s",
-                   (DWORD)g_disp.frames - frames0, every / 1000, draws_, readbacks_, g_surf_made, g_surf_freed, g_surf_made - g_surf_freed, tl);
+                g_log.line("status: %lu frames in the last %lu s, %ld draw calls (%ld of 2D art drawn sharp), %ld frames with the passes on the 3D, %ld read-backs, surfaces made %ld, freed %ld, in use %ld%s",
+                   (DWORD)g_disp.frames - frames0, every / 1000, draws_, flat_draws_, post_runs_, readbacks_, g_surf_made, g_surf_freed, g_surf_made - g_surf_freed, tl);
                 last = now; frames0 = (DWORD)g_disp.frames;
             }
         }
         fps_n_++;
         if (now - fps_t0_ >= 500) {
             fps_value_ = (fps_n_ * 1000 + (now - fps_t0_) / 2) / (now - fps_t0_);
+            if (NBA2001_DEBUG && g_core && g_core->pace_key) fps_value_ = (fps_value_ > 999 ? 999 : fps_value_) + 1000 * (DWORD)g_core->pace_mode;
             fps_n_ = 0; fps_t0_ = now;
             if (fps_on_ && fps_tex_) fps_draw(fps_value_);
         }
@@ -515,9 +919,10 @@ public:
      * description fault fixed a match runs at over 1,000 frames a second on a PC, which the game was never run
      * at. [ddraw] MaxFps=60 (default) holds each Flip until 1/60 s after the one before; 0 = no limit.
      */
+    int max_fps_ = -1;        /* -1 until read; Debug: Ctrl+F10 switches between 60 and 120 (see extras) */
     void pace(void)
     {
-        static int fps = -1;
+        int &fps = max_fps_;
         static LARGE_INTEGER next;
         static HANDLE timer;
         LARGE_INTEGER now;
@@ -528,6 +933,7 @@ public:
             if (fps > 0) timer = CreateWaitableTimerExA(NULL, NULL, 2 /* high resolution */, TIMER_ALL_ACCESS);
             g_log.line("frame rate limit: %d a second%s", fps, fps <= 0 ? " (none)" : timer ? "" : " (plain Sleep)");
         }
+        if (g_core) g_core->max_fps = fps;                         /* the core's step lock counts by it */
         if (fps <= 0) return;
         period = g_time.ticks_per_second() / fps;
         QueryPerformanceCounter(&now);
@@ -546,10 +952,80 @@ public:
         next.QuadPart += period;
     }
 
+    /*
+     * The game's gamma ramp (IDirectDrawGammaControl::SetGammaRamp, from its Gamma slider on the Detail Settings
+     * screen through dx7z.dll, which multiplies the ramp it read at the start by the slider's value). On the
+     * hardware of its day the ramp was in the display, so it covered everything shown: here it is applied when
+     * the finished picture goes to the window, menus and movies included. An identity ramp costs nothing.
+     */
+    void set_ramp(const DDGAMMARAMP *r)
+    {
+        int i, on = 0;
+        for (i = 0; i < 256; i++) {
+            ramp_[0][i] = r->red[i]; ramp_[1][i] = r->green[i]; ramp_[2][i] = r->blue[i];
+            if (r->red[i] != i * 257 || r->green[i] != i * 257 || r->blue[i] != i * 257) on = 1;
+        }
+        if (on != ramp_on_ || r->green[128] != ramp_mid_) g_log.line("gamma ramp: %s (middle %u, top %u of 65535)", on ? "set by the game" : "back to plain", (unsigned)r->green[128], (unsigned)r->green[255]);
+        ramp_mid_ = r->green[128];
+        ramp_on_ = on; ramp_dirty_ = 1;
+    }
+    void get_ramp(DDGAMMARAMP *r)
+    {
+        int i;
+        for (i = 0; i < 256; i++) {
+            if (!ramp_on_ && !ramp_dirty_) { r->red[i] = r->green[i] = r->blue[i] = (WORD)(i * 257); continue; }
+            r->red[i] = ramp_[0][i]; r->green[i] = ramp_[1][i]; r->blue[i] = ramp_[2][i];
+        }
+    }
+
     void to_window(ID3D11ShaderResourceView *src, ID3D11SamplerState *samp)
     {
         float black[4] = { 0, 0, 0, 1 };
         if (g_pic.px || g_pic.py) ID3D11DeviceContext_ClearRenderTargetView(ctx_, swap_v_, black);
+        if (ramp_on_ && ramp_tex_) {
+            if (ramp_dirty_) {
+                D3D11_MAPPED_SUBRESOURCE m;
+                if (SUCCEEDED(ID3D11DeviceContext_Map(ctx_, (ID3D11Resource *)ramp_tex_, 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) {
+                    WORD *o = (WORD *)m.pData;
+                    for (int i = 0; i < 256; i++) { o[i * 4] = ramp_[0][i]; o[i * 4 + 1] = ramp_[1][i]; o[i * 4 + 2] = ramp_[2][i]; o[i * 4 + 3] = 0xFFFF; }
+                    ID3D11DeviceContext_Unmap(ctx_, (ID3D11Resource *)ramp_tex_, 0);
+                    ramp_dirty_ = 0;
+                }
+            }
+            ID3D11DeviceContext_PSSetShaderResources(ctx_, 1, 1, &ramp_srv_);
+            ID3D11DeviceContext_PSSetSamplers(ctx_, 1, 1, &samp_linear_);
+            ps_next_ = ps_gamma_;
+        }
+        if (crt_ > 0 && !crt_tex_ && ps_crt_down_ && ps_crt_hyllian_ && ps_crt_vga_) {      /* made at first use and after each change of display */
+            if (!tex(crt_w_, 480, DXGI_FORMAT_B8G8R8A8_UNORM, D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE, D3D11_USAGE_DEFAULT, 0, &crt_tex_) ||
+                FAILED(ID3D11Device_CreateRenderTargetView(dev_, (ID3D11Resource *)crt_tex_, NULL, &crt_v_)) ||
+                FAILED(ID3D11Device_CreateShaderResourceView(dev_, (ID3D11Resource *)crt_tex_, NULL, &crt_srv_))) { g_log.line("CRT filter: could not make its %lux480 picture; off", crt_w_); crt_ = 0; }
+            crt_said_ = 0;
+        }
+        if (crt_ > 0 && crt_v_ && crt_srv_) {
+            /* the picture as the game's own 480 lines (with the game's gamma ramp), then those lines on a simulated CRT */
+            D3D11_MAPPED_SUBRESOURCE m;
+            float c[20];
+            int gamma = ps_next_ == ps_gamma_;
+            memset(c, 0, sizeof c);
+            c[15] = (float)crt_w_; c[16] = gamma ? 1.0f : 0.0f;
+            if (SUCCEEDED(ID3D11DeviceContext_Map(ctx_, (ID3D11Resource *)cb_, 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) { memcpy(m.pData, c, sizeof c); ID3D11DeviceContext_Unmap(ctx_, (ID3D11Resource *)cb_, 0); }
+            ID3D11DeviceContext_PSSetConstantBuffers(ctx_, 0, 1, &cb_);
+            ps_next_ = ps_crt_down_;
+            quad(src, crt_v_, bs_off_, 0, 0, crt_w_, 480, samp_linear_);
+            if (crt_vga_) ps_next_ = ps_crt_vga_;
+            else {
+                ps_next_ = ps_crt_hyllian_;
+                if (crt_ == 2) { c[4] = 0.62f; c[5] = 1.00f; c[6] = 1.00f; c[7] = 1.40f; c[8] = 1.0f; }         /* sharp: Catmull-Rom, beam profile 1 */
+                else if (crt_ == 3) { c[4] = 0.72f; c[5] = 1.00f; c[6] = 1.00f; c[7] = 1.20f; c[8] = 0.0f; }    /* soft: Hermite, beam profile 2 */
+                else { c[4] = 0.85f; c[5] = 0.95f; c[6] = 1.30f; c[7] = 2.50f; c[8] = 0.0f; }                   /* auto: the file's own values */
+                c[9] = 0.55f; c[10] = 2.4f; c[11] = 2.0f;                                                   /* mask, gamma in, gamma out */
+            }
+            c[12] = 2.0f; c[13] = (float)g_pic.px; c[14] = (float)g_pic.py; c[16] = 0.0f;
+            if (SUCCEEDED(ID3D11DeviceContext_Map(ctx_, (ID3D11Resource *)cb_, 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) { memcpy(m.pData, c, sizeof c); ID3D11DeviceContext_Unmap(ctx_, (ID3D11Resource *)cb_, 0); }
+            quad(crt_srv_, swap_v_, bs_off_, g_pic.px, g_pic.py, g_pic.rw, g_pic.rh, samp_point_);
+            if (!crt_said_) { crt_said_ = 1; g_log.line("CRT filter: %s, its picture %lux480, shown %lux%lu at (%d,%d)", crt_vga_ ? "vga-1080p (two lines a game line)" : crt_ == 2 ? "crt-hyllian sharp" : crt_ == 3 ? "crt-hyllian soft" : "crt-hyllian", crt_w_, g_pic.rw, g_pic.rh, g_pic.px, g_pic.py); }
+        } else
         quad(src, swap_v_, bs_off_, g_pic.px, g_pic.py, g_pic.rw, g_pic.rh, samp);
         extras();
         IDXGISwapChain_Present(swap_, 0, 0);
@@ -594,6 +1070,18 @@ public:
             memset(s->shadow, 0xA5, bytes);          /* nothing matches: the first look takes every pixel */
         }
         if (!memcmp(s->mem, s->shadow, bytes)) return;
+        if (!s->laid) s->laid = (BYTE *)zalloc(bytes + 16);
+        if (s->laid) for (y = 0; y < s->h; y++) {                     /* what the game wrote, kept for readback */
+            if (s->bpp == 16) {
+                const WORD *in = (const WORD *)(s->mem + (size_t)y * s->pitch), *old = (const WORD *)(s->shadow + (size_t)y * s->pitch);
+                WORD *ld = (WORD *)(s->laid + (size_t)y * s->pitch);
+                for (x = 0; x < s->w; x++) if (in[x] != old[x]) ld[x] = in[x];
+            } else {
+                const DWORD *in = (const DWORD *)(s->mem + (size_t)y * s->pitch), *old = (const DWORD *)(s->shadow + (size_t)y * s->pitch);
+                DWORD *ld = (DWORD *)(s->laid + (size_t)y * s->pitch);
+                for (x = 0; x < s->w; x++) if (in[x] != old[x]) ld[x] = in[x] & 0xFFFFFFu;
+            }
+        }
         for (y = 0; y < s->h; y++) {
             DWORD *out = wide_ + (size_t)y * s->w;
             if (s->bpp == 16) {
@@ -607,18 +1095,58 @@ public:
         memcpy(s->shadow, s->mem, bytes);
         if (!changed) return;
         ID3D11DeviceContext_UpdateSubresource(ctx_, (ID3D11Resource *)layer_, 0, NULL, wide_, s->w * 4, 0);
-        ps_next_ = ps_layer_;
-        quad(layer_srv_, rt_v_, bs_off_, 0, 0, g_pic.rw, g_pic.rh, g_pic.rw == g_pic.gw ? samp_point_ : samp_linear_);
+        if (scaling_ > 0) {                              /* the sharp sampling's scale, for ps_layer_sharp (misc.z) */
+            D3D11_MAPPED_SUBRESOURCE m;
+            float c[20];
+            memset(c, 0, sizeof c);
+            c[18] = g_pic.tw > g_pic.gw ? (float)g_pic.tw / (float)g_pic.gw : 1.0f;
+            if (SUCCEEDED(ID3D11DeviceContext_Map(ctx_, (ID3D11Resource *)cb_, 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) { memcpy(m.pData, c, sizeof c); ID3D11DeviceContext_Unmap(ctx_, (ID3D11Resource *)cb_, 0); }
+            ID3D11DeviceContext_PSSetConstantBuffers(ctx_, 0, 1, &cb_);
+        }
+        ps_next_ = scaling_ > 0 ? ps_layer_sharp_ : ps_layer_;
+        quad(layer_srv_, rt_v_, bs_off_, 0, 0, g_pic.tw, g_pic.th, g_pic.tw == g_pic.gw ? samp_point_ : samp_linear_);
+        rt_ms_dirty_ = 1;
         InterlockedIncrement(&layer_uploads_);
     }
 
-    /* before the game reads the back buffer: bring back what the triangles drew since the last look */
+    /* before the game reads the back buffer: bring back what the triangles drew since the last look.
+     *
+     * Edges (since build 20261206.0600; Debug: LayerEdges=0 = as before). The game often writes its 2D again
+     * with the colours it already had, and only pixels whose value changes are laid over the picture. Where
+     * triangles covered part of a game pixel of that 2D (the edge of a head on the line-ups screen, picture
+     * larger than the game's), the value read back for it could be the 2D's own colour still: the game wrote
+     * the same again, nothing changed, and the triangles' pixels stayed in that corner for good. Smooth
+     * enlarging hid most of it (pixels near a changed one are written again); sharp and integer showed rows of
+     * dots that kept the colour of whatever touched them last (a test PC, 6 Dec 2026). So a game pixel
+     * that is not one colour in the picture, but reads back as the colour the game last wrote there, is handed
+     * to the game one step off in green: writing the old colour again then counts as a change. The step
+     * stays in the game's copy until the next read-back or clear replaces it (the game locks several times a
+     * frame, and may write at any of them); it is never drawn unless the game copies it somewhere.
+     */
     void readback(surf *s)
     {
         D3D11_MAPPED_SUBRESOURCE m;
         DWORD x, y;
+        int edges;
         if (!rt_changed_ || !s || !s->mem || !dev_ || s->w != g_pic.gw || s->h != g_pic.gh) return;
         rt_changed_ = 0;
+        resolve();
+        if (edges_ < 0) edges_ = !NBA2001_DEBUG || g_settings.get_int("LayerEdges", 1);
+        edge_n_ = 0;
+        edges = edges_ && ps_down_ && s->laid && g_pic.tw > g_pic.gw;
+        if (edges && edge_cap_ < s->w * s->h) {
+            if (edge_idx_) HeapFree(GetProcessHeap(), 0, edge_idx_);
+            edge_idx_ = (DWORD *)zalloc((size_t)s->w * s->h * 4); edge_cap_ = edge_idx_ ? s->w * s->h : 0;
+            if (!edge_idx_) edges = 0;
+        }
+        if (edges) {
+            float c[20];
+            memset(c, 0, sizeof c);
+            c[16] = (float)g_pic.tw / (float)g_pic.gw; c[17] = (float)g_pic.th / (float)g_pic.gh;
+            if (SUCCEEDED(ID3D11DeviceContext_Map(ctx_, (ID3D11Resource *)cb_, 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) { memcpy(m.pData, c, sizeof c); ID3D11DeviceContext_Unmap(ctx_, (ID3D11Resource *)cb_, 0); }
+            ID3D11DeviceContext_PSSetConstantBuffers(ctx_, 0, 1, &cb_);
+            ps_next_ = ps_down_;
+        }
         quad(rt_srv_, small_v_, bs_off_, 0, 0, g_pic.gw, g_pic.gh, samp_linear_);      /* down to the game's size */
         ID3D11DeviceContext_CopyResource(ctx_, (ID3D11Resource *)stage_, (ID3D11Resource *)small_);
         if (FAILED(ID3D11DeviceContext_Map(ctx_, (ID3D11Resource *)stage_, 0, D3D11_MAP_READ, 0, &m))) return;
@@ -628,18 +1156,136 @@ public:
                 WORD *out = (WORD *)(s->mem + (size_t)y * s->pitch);
                 for (x = 0; x < s->w; x++) { DWORD p = in[x]; out[x] = (WORD)(((p >> 19) & 31) << 11 | ((p >> 10) & 63) << 5 | ((p >> 3) & 31)); }
             } else memcpy(s->mem + (size_t)y * s->pitch, in, (size_t)s->w * 4);
+            if (edges) for (x = 0; x < s->w; x++) if ((in[x] >> 24) & 1) {
+                if (s->bpp == 16) {
+                    WORD *out = (WORD *)(s->mem + (size_t)y * s->pitch);
+                    if (out[x] == ((const WORD *)(s->laid + (size_t)y * s->pitch))[x]) { out[x] ^= 0x0020; edge_idx_[edge_n_++] = y * s->w + x; }
+                } else {
+                    DWORD *out = (DWORD *)(s->mem + (size_t)y * s->pitch);
+                    if ((out[x] & 0xFFFFFFu) == ((const DWORD *)(s->laid + (size_t)y * s->pitch))[x]) { out[x] ^= 0x100; edge_idx_[edge_n_++] = y * s->w + x; }
+                }
+            }
         }
         ID3D11DeviceContext_Unmap(ctx_, (ID3D11Resource *)stage_, 0);
+        if (edge_n_) { if (!edge_total_) g_log.line("2D edges: %lu game pixels handed over one step off (the triangles had touched them)", edge_n_); InterlockedExchangeAdd(&edge_total_, (LONG)edge_n_); }
         if (!s->shadow) s->shadow = (BYTE *)zalloc((size_t)s->pitch * s->h + 16);
         if (s->shadow) memcpy(s->shadow, s->mem, (size_t)s->pitch * s->h);
         InterlockedIncrement(&readbacks_);
+        if (clip_x_ == 0 && clip_y_ == 0 && clip_w_ == kHeld && clip_h_ == kHeld && g_pic.gw > kHeld && g_pic.gh > kHeld) held_capture(s);
+    }
+
+    /*
+     * Full resolution where the game holds a frame ([ddraw] FullResHeld=1, default). At a camera cut the game
+     * draws its view once more into a 256x256 corner of the back buffer, reads that back (0x418650) and makes
+     * a texture of it: the card that turns away. We draw that corner at the target's scale like everything
+     * else, so it is there at full resolution when the game reads it. Here, at that read, the corner is kept
+     * (held_tex_) together with the 256x256 picture the game was given; when the game then fills a 256x256
+     * texture with that same picture (upload_level compares), the texture gets the kept corner instead.
+     */
+    void held_capture(surf *s)
+    {
+        DWORD x, y, w = (DWORD)(((ULONGLONG)kHeld * g_pic.tw + g_pic.gw / 2) / g_pic.gw), h = (DWORD)(((ULONGLONG)kHeld * g_pic.th + g_pic.gh / 2) / g_pic.gh);
+        if (held_on_ < 0) { held_on_ = (int)g_settings.get_int("FullResHeld", 1); g_log.line("frames the game holds at full resolution (FullResHeld): %s", held_on_ ? "on" : "off"); }
+        if (!held_on_ || w <= kHeld || h <= kHeld) return;                /* nothing to gain */
+        if (held_tex_ && (held_w_ != w || held_h_ != h)) { ID3D11RenderTargetView_Release(held_v_); ID3D11Texture2D_Release(held_tex_); held_v_ = NULL; held_tex_ = NULL; }
+        if (!held_tex_) {
+            if (!tex(w, h, DXGI_FORMAT_B8G8R8A8_UNORM, D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE, D3D11_USAGE_DEFAULT, 0, &held_tex_)) return;
+            if (FAILED(ID3D11Device_CreateRenderTargetView(dev_, (ID3D11Resource *)held_tex_, NULL, &held_v_))) { ID3D11Texture2D_Release(held_tex_); held_tex_ = NULL; return; }
+            held_w_ = w; held_h_ = h;
+        }
+        if (!held_rgb_) held_rgb_ = (DWORD *)zalloc((size_t)kHeld * kHeld * 4);
+        if (!held_rgb_) return;
+        ps_next_ = ps_opaque_;
+        quad(rt_srv_, held_v_, bs_off_, 0, 0, g_pic.tw, g_pic.th, samp_point_);     /* the corner, one to one (the rest falls outside) */
+        for (y = 0; y < kHeld; y++) {
+            DWORD *o = held_rgb_ + (size_t)y * kHeld;
+            if (s->bpp == 16) { const WORD *in = (const WORD *)(s->mem + (size_t)y * s->pitch); for (x = 0; x < kHeld; x++) o[x] = widen565(in[x]); }
+            else { const DWORD *in = (const DWORD *)(s->mem + (size_t)y * s->pitch); for (x = 0; x < kHeld; x++) o[x] = in[x] & 0xFFFFFFu; }
+        }
+        held_valid_ = 1; held_frame_ = g_disp.frames;
+        if (NBA2001_DEBUG) g_log.line("held frame: the game read a 256x256 view (frame %ld); kept at %lux%lu", (long)g_disp.frames, w, h);
+    }
+
+    /* is this 256x256 texture picture (32 bits a pixel) the view the game last read? Sampled, with room for the
+       rounding of 16-bit formats. A picture of one flat colour is not taken as a match. */
+    int held_same(const DWORD *px)
+    {
+        DWORD x, y, lo = 255, hi = 0;
+        if (!held_valid_ || !held_rgb_ || g_disp.frames - held_frame_ > 600) return 0;
+        for (y = 2; y < kHeld; y += 5) for (x = 3; x < kHeld; x += 7) {
+            DWORD a = px[y * kHeld + x], b = held_rgb_[y * kHeld + x];
+            int k;
+            for (k = 0; k < 24; k += 8) { int d = (int)((a >> k) & 255) - (int)((b >> k) & 255); if (d > 12 || d < -12) return 0; }
+            if ((b & 255) < lo) lo = b & 255;
+            if ((b & 255) > hi) hi = b & 255;
+        }
+        return hi - lo > 16;
+    }
+
+    /*
+     * The passes on the 3D of a match. The core says when the game starts on its overlays (CoreLink.overlays):
+     * what is in the target then is the finished 3D, and it is smoothed at its edges ([ddraw] Fxaa=1),
+     * sharpened (Sharpen=1 to 100) and given its debanding noise (Deband=1) before the score and the rest are
+     * drawn over it, so text and boxes stay as they are. Menus, and a frame the game draws no overlays for
+     * (the replay screen), are not touched.
+     */
+    void post(void)
+    {
+        ID3D11Buffer *cb = cb_;
+        D3D11_MAPPED_SUBRESOURCE m;
+        ID3D11ShaderResourceView *src;
+        float c[20];
+        post_done_ = 1;
+        if (!post_[0] || !post_[1] || post_off_) return;
+        InterlockedIncrement(&post_runs_);
+        if (!post_said_) { post_said_ = 1; g_log.line("passes on the 3D: first run, on a target of %dx%d", g_pic.tw, g_pic.th); }
+        resolve();
+        src = rt_srv_;
+        memset(c, 0, sizeof c);
+        c[4] = (float)sharpen_ / 100.0f; c[5] = deband_ ? 1.0f : 0.0f;                  /* ops.x, ops.y */
+        c[16] = 1.0f / (float)g_pic.tw; c[17] = 1.0f / (float)g_pic.th;                 /* misc.xy */
+        c[18] = (float)(post_frames_ % 61) * 3.7f; c[19] = (float)(post_frames_++ % 53) * 5.3f;   /* misc.zw: the noise moves */
+        if (FAILED(ID3D11DeviceContext_Map(ctx_, (ID3D11Resource *)cb_, 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) return;
+        memcpy(m.pData, c, sizeof c);
+        ID3D11DeviceContext_Unmap(ctx_, (ID3D11Resource *)cb_, 0);
+        ID3D11DeviceContext_PSSetConstantBuffers(ctx_, 0, 1, &cb);
+        if (edge_aa_) { ps_next_ = ps_edge_; quad(src, post_v_[0], bs_off_, 0, 0, g_pic.tw, g_pic.th, samp_linear_); src = post_srv_[0]; }
+        if (sharpen_ || deband_) { ps_next_ = ps_sharp_; quad(src, post_v_[1], bs_off_, 0, 0, g_pic.tw, g_pic.th, samp_point_); src = post_srv_[1]; }
+        quad(src, rt_v_, bs_off_, 0, 0, g_pic.tw, g_pic.th, samp_point_);              /* back into the target (every sample of it) */
+        rt_ms_dirty_ = 1;
+    }
+
+    /* Msaa: the many-sampled target made into a picture, before anything reads it as one */
+    void resolve(void)
+    {
+        if (!rt_res_ || !rt_ms_dirty_) return;
+        ID3D11DeviceContext_ResolveSubresource(ctx_, (ID3D11Resource *)rt_res_, 0, (ID3D11Resource *)rt_, 0, DXGI_FORMAT_B8G8R8A8_UNORM);
+        rt_ms_dirty_ = 0;
     }
 
     /* Flip: show the render target */
+    /* the CRT filter switched while the game runs (the pad's right stick button through the core; Debug: Ctrl+F7):
+       everything that follows the picture's size is made again, and the game's 2D is laid over it afresh */
+    void crt_check(surf *back)
+    {
+        LONG want;
+        if (!g_core || g_core->size < sizeof(CoreLink) || !dev_) return;
+        want = g_core->crt_want;
+        if (want < 0 || want > 3 || want == crt_) return;
+        crt_ = (int)want;
+        g_log.line("CRT filter: now %s", crt_ == 1 ? "auto" : crt_ == 2 ? "sharp" : crt_ == 3 ? "soft" : "off");
+        resize(g_pic.gw, g_pic.gh);
+        if (back && back->shadow) memset(back->shadow, 0xA5, (size_t)back->pitch * back->h);
+        if (back) layer_sync(back);
+    }
+
     void present(surf *back)
     {
         if (!back || !start(back->w, back->h)) return;
-        to_window(rt_srv_, samp_point_);
+        crt_check(back);
+        post_done_ = 0;
+        resolve();
+        to_window(rt_srv_, g_pic.tw == g_pic.rw && g_pic.th == g_pic.rh ? samp_point_ : samp_linear_);
         if (InterlockedIncrement(&g_disp.frames) == 1) g_log.line("first frame shown (%lux%lu, flipped)", back->w, back->h);
     }
 
@@ -649,32 +1295,24 @@ public:
         if (flags & D3DCLEAR_TARGET) {
             float c[4] = { ((color >> 16) & 255) / 255.0f, ((color >> 8) & 255) / 255.0f, (color & 255) / 255.0f, 1.0f };
             ID3D11DeviceContext_ClearRenderTargetView(ctx_, rt_v_, c);
-            rt_changed_ = 1;
+            rt_changed_ = 1; rt_ms_dirty_ = 1; rt_ms_dirty_ = 1;
         }
         if (flags & (D3DCLEAR_ZBUFFER | D3DCLEAR_STENCIL)) ID3D11DeviceContext_ClearDepthStencilView(ctx_, ds_v_, D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL, z, 0);
     }
 
     /* a texture surface's pixels as a Direct3D 11 texture, made again when the game changed them */
-    ID3D11ShaderResourceView *texture(surf *s)
+    /* one level of a texture from the game's surface: DXT as it is, everything else widened to 32 bits */
+    void upload_level(surf *s, ID3D11Texture2D *t, UINT level)
     {
         DWORD x, y, *out;
         const DDPIXELFORMAT *p;
-        if (!s || !s->mem || !s->w || !s->h) return NULL;
-        if (s->srv && !s->dirty) return s->srv;
-        if (!s->tex) {
-            DXGI_FORMAT fmt = !s->fourcc ? DXGI_FORMAT_B8G8R8A8_UNORM : s->fourcc == MAKEFOURCC('D', 'X', 'T', '1') ? DXGI_FORMAT_BC1_UNORM : DXGI_FORMAT_BC2_UNORM;
-            if (s->fourcc && ((s->w & 3) || (s->h & 3))) return NULL;     /* block-compressed textures come in multiples of four */
-            if (!tex(s->w, s->h, fmt, D3D11_BIND_SHADER_RESOURCE, D3D11_USAGE_DEFAULT, 0, &s->tex)) return NULL;
-            if (FAILED(ID3D11Device_CreateShaderResourceView(dev_, (ID3D11Resource *)s->tex, NULL, &s->srv))) return NULL;
-        }
         if (s->fourcc) {                                                  /* DXT1 is BC1, DXT2 and DXT3 are BC2: no conversion */
-            ID3D11DeviceContext_UpdateSubresource(ctx_, (ID3D11Resource *)s->tex, 0, NULL, s->mem, ((s->w + 3) / 4) * (s->fourcc == MAKEFOURCC('D', 'X', 'T', '1') ? 8 : 16), 0);
-            s->dirty = 0;
+            ID3D11DeviceContext_UpdateSubresource(ctx_, (ID3D11Resource *)t, level, NULL, s->mem, ((s->w + 3) / 4) * (s->fourcc == MAKEFOURCC('D', 'X', 'T', '1') ? 8 : 16), 0);
             InterlockedIncrement(&dxt_textures_);
-            return s->srv;
+            return;
         }
         out = (DWORD *)HeapAlloc(GetProcessHeap(), 0, (size_t)s->w * s->h * 4);
-        if (!out) return NULL;
+        if (!out) return;
         p = &s->pf;
         for (y = 0; y < s->h; y++) {
             DWORD *o = out + (size_t)y * s->w;
@@ -693,9 +1331,71 @@ public:
                 }
             } else memset(o, 0xFF, (size_t)s->w * 4);
         }
-        ID3D11DeviceContext_UpdateSubresource(ctx_, (ID3D11Resource *)s->tex, 0, NULL, out, s->w * 4, 0);
+        if (!level && s->w == kHeld && s->h == kHeld && held_valid_) {
+            held_match_ = held_same(out);
+            if (NBA2001_DEBUG && g_disp.frames - held_frame_ <= 600) g_log.line("held frame: a 256x256 texture filled %ld frames after the read (%lu bits, red mask 0x%lX): %s", (long)(g_disp.frames - held_frame_), s->bpp, p->dwRBitMask, held_match_ ? "the same picture" : "another picture");
+        }
+        ID3D11DeviceContext_UpdateSubresource(ctx_, (ID3D11Resource *)t, level, NULL, out, s->w * 4, 0);
         HeapFree(GetProcessHeap(), 0, out);
-        s->dirty = 0;
+    }
+
+    /*
+     * The texture for one of the game's surfaces. The game makes most of its textures with their smaller
+     * levels attached (a mip chain) and asks for them to be used (mip filter "point" on nine draws in ten of
+     * a match); up to 0.2.0 only the top level was taken, so far textures shimmered. [ddraw] MipMaps=1
+     * (default) takes every level the game filled, as long as each is half the one before; 0 = the top level
+     * only, as 0.2.0.
+     */
+    ID3D11ShaderResourceView *texture(surf *s)
+    {
+        surf *lv;
+        UINT n, i;
+        int dirty;
+        if (!s || !s->mem || !s->w || !s->h) return NULL;
+        if (mipmaps_ < 0) mipmaps_ = (int)g_settings.get_int("MipMaps", 1);
+        for (n = 1, lv = s; mipmaps_ && lv->next_mip && n < 14; n++) {
+            surf *m = lv->next_mip;
+            DWORD w = lv->w > 1 ? lv->w / 2 : 1, h = lv->h > 1 ? lv->h / 2 : 1;
+            if (!m->mem || m->w != w || m->h != h || m->fourcc != s->fourcc || m->bpp != s->bpp || (s->fourcc && ((m->w & 3) || (m->h & 3)))) break;
+            lv = m;
+        }
+        for (dirty = 0, lv = s, i = 0; i < n; i++, lv = lv->next_mip) dirty |= lv->dirty;
+        if (s->srv && !dirty && s->levels == n) return s->srv;
+        if (s->tex && (s->levels != n || s->held)) {                      /* the chain changed, or it held our copy of a frame: start again */
+            if (s->srv) ID3D11ShaderResourceView_Release(s->srv);
+            ID3D11Texture2D_Release(s->tex);
+            s->srv = NULL; s->tex = NULL; s->held = 0;
+        }
+        if (!s->tex) {
+            D3D11_TEXTURE2D_DESC d;
+            if (s->fourcc && ((s->w & 3) || (s->h & 3))) return NULL;     /* block-compressed textures come in multiples of four */
+            memset(&d, 0, sizeof d);
+            d.Width = s->w; d.Height = s->h; d.MipLevels = n; d.ArraySize = 1; d.SampleDesc.Count = 1; d.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+            d.Format = !s->fourcc ? DXGI_FORMAT_B8G8R8A8_UNORM : s->fourcc == MAKEFOURCC('D', 'X', 'T', '1') ? DXGI_FORMAT_BC1_UNORM : DXGI_FORMAT_BC2_UNORM;
+            if (FAILED(ID3D11Device_CreateTexture2D(dev_, &d, NULL, &s->tex))) return NULL;
+            if (FAILED(ID3D11Device_CreateShaderResourceView(dev_, (ID3D11Resource *)s->tex, NULL, &s->srv))) return NULL;
+            s->levels = n;
+            dirty = -1;                                                   /* every level */
+        }
+        for (lv = s, i = 0; i < n; i++, lv = lv->next_mip) {
+            if (dirty < 0 || lv->dirty) upload_level(lv, s->tex, i);
+            lv->dirty = 0;
+        }
+        if (held_match_) {                                               /* the frame the game captured: our full-resolution copy of it */
+            D3D11_TEXTURE2D_DESC d;
+            ID3D11Texture2D *t = NULL;
+            ID3D11ShaderResourceView *v = NULL;
+            held_match_ = 0;
+            memset(&d, 0, sizeof d);
+            d.Width = held_w_; d.Height = held_h_; d.MipLevels = 1; d.ArraySize = 1; d.SampleDesc.Count = 1; d.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+            d.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+            if (SUCCEEDED(ID3D11Device_CreateTexture2D(dev_, &d, NULL, &t)) && SUCCEEDED(ID3D11Device_CreateShaderResourceView(dev_, (ID3D11Resource *)t, NULL, &v))) {
+                ID3D11DeviceContext_CopyResource(ctx_, (ID3D11Resource *)t, (ID3D11Resource *)held_tex_);
+                ID3D11ShaderResourceView_Release(s->srv); ID3D11Texture2D_Release(s->tex);
+                s->tex = t; s->srv = v; s->held = 1;
+                g_log.line("held frame: the game's 256x256 capture shown at %lux%lu", held_w_, held_h_);
+            } else if (t) ID3D11Texture2D_Release(t);
+        }
         return s->srv;
     }
 
@@ -733,16 +1433,37 @@ public:
             D3D11_SAMPLER_DESC sm;
             DWORD u = st_.tss[0][D3DTSS_ADDRESSU], v = st_.tss[0][D3DTSS_ADDRESSV];
             int mag = st_.tss[0][D3DTSS_MAGFILTER] >= D3DTFG_LINEAR, min = st_.tss[0][D3DTSS_MINFILTER] >= D3DTFN_LINEAR;
+            DWORD mipf = st_.tss[0][D3DTSS_MIPFILTER];                    /* 1 none, 2 point, 3 linear */
+            int mip = mipf == D3DTFP_LINEAR || (mipf == D3DTFP_POINT && trilinear_);
+            float bias;
+            if (trilinear_ < 0) {                                         /* first use: the two filter settings */
+                if (mipmaps_ < 0) mipmaps_ = (int)g_settings.get_int("MipMaps", 1);
+                trilinear_ = (int)g_settings.get_int("Trilinear", 1);
+                aniso_ = (int)g_settings.get_int("Anisotropy", 16);
+                if (aniso_ < 2) aniso_ = 0; else if (aniso_ > 16) aniso_ = 16;
+                g_log.line("texture filtering: MipMaps=%d Trilinear=%d Anisotropy=%d", mipmaps_, trilinear_, aniso_);
+                mip = mipf == D3DTFP_LINEAR || (mipf == D3DTFP_POINT && trilinear_);
+            }
             if (samp_game_) ID3D11SamplerState_Release(samp_game_);
             samp_game_ = NULL;
             memset(&sm, 0, sizeof sm);
-            sm.Filter = mag && min ? D3D11_FILTER_MIN_MAG_LINEAR_MIP_POINT : mag ? D3D11_FILTER_MIN_POINT_MAG_LINEAR_MIP_POINT :
-                        min ? D3D11_FILTER_MIN_LINEAR_MAG_MIP_POINT : D3D11_FILTER_MIN_MAG_MIP_POINT;
+            /* [ddraw] Trilinear=1: levels blended where the game asks for the nearest one. Anisotropy=2 to 16:
+               where the game filters smoothly, as many samples along the slope of a surface seen at an angle. */
+            if (aniso_ && mag && min) { sm.Filter = D3D11_FILTER_ANISOTROPIC; sm.MaxAnisotropy = (UINT)aniso_; }
+            else sm.Filter = (D3D11_FILTER)((min ? 0x10 : 0) | (mag ? 0x4 : 0) | (mip ? 0x1 : 0));      /* the three bits of D3D11_FILTER */
             sm.AddressU = (D3D11_TEXTURE_ADDRESS_MODE)(u >= 1 && u <= 4 ? u : 1);
             sm.AddressV = (D3D11_TEXTURE_ADDRESS_MODE)(v >= 1 && v <= 4 ? v : 1);
             sm.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
-            sm.MaxLOD = D3D11_FLOAT32_MAX;
+            sm.MaxLOD = mipf <= D3DTFP_NONE ? 0.0f : D3D11_FLOAT32_MAX;       /* no mip filter: the top level only */
+            memcpy(&bias, &st_.tss[0][D3DTSS_MIPMAPLODBIAS], 4);
+            if (bias > -8.0f && bias < 8.0f) sm.MipLODBias = bias;
             ID3D11Device_CreateSamplerState(dev_, &sm, &samp_game_);
+            if (samp_2d_) ID3D11SamplerState_Release(samp_2d_);
+            samp_2d_ = NULL;
+            if (scaling_ > 0) {                /* the same wrapping, smooth, top level only: for the sharp sampling of 2D art */
+                sm.Filter = D3D11_FILTER_MIN_MAG_LINEAR_MIP_POINT; sm.MaxAnisotropy = 0; sm.MaxLOD = 0.0f; sm.MipLODBias = 0.0f;
+                ID3D11Device_CreateSamplerState(dev_, &sm, &samp_2d_);
+            }
             st_.samp_dirty = 0;
         }
     }
@@ -753,18 +1474,34 @@ public:
         ID3D11ShaderResourceView *srv, *none = NULL;
         UINT stride = 32, off = 0;
         float c[20];
+        int flat = 0, flat_z = 0;
         DWORD tf = st_.rs[D3DRENDERSTATE_TEXTUREFACTOR];
         if (!back || !start(back->w, back->h) || !nverts || !nidx || nverts > kMaxVerts || nidx > kMaxIndices) return;
+        if (g_core && g_core->overlays && !post_done_ && (sharpen_ > 0 || edge_aa_ || deband_)) post();
         apply_state();
         srv = texture(st_.tex[0]);
-        if (FAILED(ID3D11DeviceContext_Map(ctx_, (ID3D11Resource *)vb_, 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) return;
-        memcpy(m.pData, verts, (size_t)nverts * 32);
-        ID3D11DeviceContext_Unmap(ctx_, (ID3D11Resource *)vb_, 0);
-        if (FAILED(ID3D11DeviceContext_Map(ctx_, (ID3D11Resource *)ib_, 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) return;
-        memcpy(m.pData, idx, (size_t)nidx * 2);
-        ID3D11DeviceContext_Unmap(ctx_, (ID3D11Resource *)ib_, 0);
+        /* The vertices and indices go one after another into the two buffers, which are thrown away only when full
+           (since build 20261206.1100). Before, each draw threw away both whole buffers (2 MB and 768 KB) to write a
+           few hundred bytes: about 160 times a frame in a match. On a handheld PC (AMD) that kept the game's thread
+           in the driver for about 15 ms a frame, and a match ran at about 50 frames a second with the GPU 30% busy
+           (6 Dec 2026). Debug: DrawRing=0 = as before. */
+        if (draw_ring_ < 0) draw_ring_ = !NBA2001_DEBUG || g_settings.get_int("DrawRing", 1);
+        if (!draw_ring_) vb_at_ = ib_at_ = 0xFFFFFFFFu;
+        {
+            D3D11_MAP how = D3D11_MAP_WRITE_NO_OVERWRITE;
+            if (vb_at_ > kMaxVerts || kMaxVerts - vb_at_ < nverts) { how = D3D11_MAP_WRITE_DISCARD; vb_at_ = 0; }
+            if (FAILED(ID3D11DeviceContext_Map(ctx_, (ID3D11Resource *)vb_, 0, how, 0, &m))) { vb_at_ = 0xFFFFFFFFu; return; }
+            memcpy((BYTE *)m.pData + (size_t)vb_at_ * 32, verts, (size_t)nverts * 32);
+            ID3D11DeviceContext_Unmap(ctx_, (ID3D11Resource *)vb_, 0);
+            how = D3D11_MAP_WRITE_NO_OVERWRITE;
+            if (ib_at_ > kMaxIndices || kMaxIndices - ib_at_ < nidx) { how = D3D11_MAP_WRITE_DISCARD; ib_at_ = 0; }
+            if (FAILED(ID3D11DeviceContext_Map(ctx_, (ID3D11Resource *)ib_, 0, how, 0, &m))) { ib_at_ = 0xFFFFFFFFu; return; }
+            memcpy((BYTE *)m.pData + (size_t)ib_at_ * 2, idx, (size_t)nidx * 2);
+            ID3D11DeviceContext_Unmap(ctx_, (ID3D11Resource *)ib_, 0);
+        }
         memset(c, 0, sizeof c);
         c[0] = 2.0f / (float)g_pic.gw; c[1] = 2.0f / (float)g_pic.gh;
+        c[2] = g_core ? (float)g_core->shift_x : 0.0f;       /* widescreen: the match overlays drawn in the middle 4:3 */
         c[4] = (float)st_.tss[0][D3DTSS_COLOROP]; c[5] = (float)(st_.tss[0][D3DTSS_COLORARG1] & 15); c[6] = (float)(st_.tss[0][D3DTSS_COLORARG2] & 15);
         c[7] = (float)st_.tss[0][D3DTSS_ALPHAOP];
         c[8] = (float)(st_.tss[0][D3DTSS_ALPHAARG1] & 15); c[9] = (float)(st_.tss[0][D3DTSS_ALPHAARG2] & 15);
@@ -773,10 +1510,30 @@ public:
         c[12] = ((tf >> 16) & 255) / 255.0f; c[13] = ((tf >> 8) & 255) / 255.0f; c[14] = (tf & 255) / 255.0f; c[15] = (tf >> 24) / 255.0f;
         c[16] = st_.rs[D3DRENDERSTATE_SPECULARENABLE] ? 1.0f : 0.0f;
         c[17] = srv ? 1.0f : 0.0f;
+        /* [ddraw] Scaling=sharp or integer: 2D art is what the game draws flat on the screen with no depth test
+           (menus, the score and the other match overlays): every corner at the same depth and the same 1/w. */
+        /* Build 20261206.0500 took this out on a wrong guess at the cause of the dots of readback's edges; back
+           since 0700 (tested and kept). Debug: SharpDraws=0 leaves the triangle-drawn art smooth. */
+        if (sharp_draws_ < 0) sharp_draws_ = !NBA2001_DEBUG || g_settings.get_int("SharpDraws", 1);
+        if (sharp_draws_ > 0 && scaling_ > 0 && srv && samp_2d_ && !st_.rs[D3DRENDERSTATE_ZENABLE]) {
+            const float *v = (const float *)verts;
+            DWORD k;
+            for (k = 1; k < nverts && v[k * 8 + 3] == v[3] && v[k * 8 + 2] == v[2]; k++) ;
+            flat = k == nverts;
+        }
+        c[18] = flat ? (g_pic.tw > g_pic.gw ? (float)g_pic.tw / (float)g_pic.gw : 1.0f) : 0.0f;      /* misc.z: sharp sampling, and its scale */
+        if (depth32_ > 0 || shadow_test_) {
+            const float *v = (const float *)verts;
+            DWORD k;
+            for (k = 1; k < nverts && v[k * 8 + 2] == v[2]; k++) ;
+            flat_z = k == nverts;
+            c[19] = v[2];
+            if (shadow_test_ && flat_z && st_.rs[D3DRENDERSTATE_ZFUNC] == D3DCMP_NOTEQUAL) c[3] = 1.0f;
+        }
         if (FAILED(ID3D11DeviceContext_Map(ctx_, (ID3D11Resource *)cb_, 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) return;
         memcpy(m.pData, c, sizeof c);
         ID3D11DeviceContext_Unmap(ctx_, (ID3D11Resource *)cb_, 0);
-        view(0, 0, g_pic.rw, g_pic.rh);
+        view(0, 0, g_pic.tw, g_pic.th);
         clip_apply();
         { DWORD cull = st_.rs[D3DRENDERSTATE_CULLMODE]; if (cull == D3DCULL_CW) ID3D11DeviceContext_RSSetState(ctx_, rs_cw_); else if (cull == D3DCULL_CCW) ID3D11DeviceContext_RSSetState(ctx_, rs_ccw_); }
         ID3D11DeviceContext_OMSetRenderTargets(ctx_, 1, &rt_v_, ds_v_);
@@ -787,14 +1544,16 @@ public:
         ID3D11DeviceContext_IASetVertexBuffers(ctx_, 0, 1, &vb_, &stride, &off);
         ID3D11DeviceContext_IASetIndexBuffer(ctx_, ib_, DXGI_FORMAT_R16_UINT, 0);
         ID3D11DeviceContext_VSSetShader(ctx_, vs_game_, NULL, 0);
-        ID3D11DeviceContext_PSSetShader(ctx_, ps_game_, NULL, 0);
+        ID3D11DeviceContext_PSSetShader(ctx_, depth32_ > 0 && flat_z ? ps_game_z_ : ps_game_, NULL, 0);
         ID3D11DeviceContext_VSSetConstantBuffers(ctx_, 0, 1, &cb_);
         ID3D11DeviceContext_PSSetConstantBuffers(ctx_, 0, 1, &cb_);
         ID3D11DeviceContext_PSSetShaderResources(ctx_, 0, 1, srv ? &srv : &none);
-        ID3D11DeviceContext_PSSetSamplers(ctx_, 0, 1, &samp_game_);
-        ID3D11DeviceContext_DrawIndexed(ctx_, nidx, 0, 0);
+        ID3D11DeviceContext_PSSetSamplers(ctx_, 0, 1, flat ? &samp_2d_ : &samp_game_);
+        if (flat) InterlockedIncrement(&flat_draws_);
+        ID3D11DeviceContext_DrawIndexed(ctx_, nidx, ib_at_, (INT)vb_at_);
+        vb_at_ += nverts; ib_at_ += nidx;
         ID3D11DeviceContext_PSSetShaderResources(ctx_, 0, 1, &none);
-        rt_changed_ = 1;
+        rt_changed_ = 1; rt_ms_dirty_ = 1;
         InterlockedIncrement(&draws_);
     }
 };

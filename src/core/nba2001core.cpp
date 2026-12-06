@@ -46,6 +46,8 @@
 #include "nba2001_build.h"
 #include "nba2001_types.h"
 #include "nba2001_runtime.h"
+#include "nba2001_framelog.h"
+#include "nba2001_link.h"
 #include "nba2001_sha256.h"
 #include "nba2001_exe.h"
 
@@ -496,6 +498,7 @@ HRESULT __stdcall di_info_c(void *dev, void *buf) { return di_info(dev, buf); }
  * whether it is attached. ControllerFix=0 gives the original back (the log lines stay).
  */
 #include "sdl3.inc"
+static void link_crt_toggle(void);      /* the pad's right stick button: CRT filter off / auto (below, with the link) */
 #include "pads_sdl.inc"
 
 struct di_instance {                    /* DIDEVICEINSTANCEA */
@@ -717,7 +720,11 @@ static void fixes_setup(HMODULE exe)
  * [core] TimerFix=1: the exe's GetTickCount becomes a millisecond clock from the performance counter, and
  * its timeSetEvent no longer arms a winmm timer: one thread of ours calls the game's own tick routine
  * every 1/120 s by the performance counter and waits for the game's counter to move before the next, so
- * no tick is lost and none comes early. The game's code is otherwise as it was.
+ * no tick is lost and none comes early. The game's code is otherwise as it was. ("The precise clock".)
+ * The hooks pass everything through while g_precise is 0, so the precise clock can be switched on and
+ * off while the game runs (Debug, the pacing test key).
+ *
+ * [core] StepLock=1 (Release 4): see "the step lock" below. It does not need the precise clock.
  * [core] TickLog=1 (Debug): every 5 s, the ticks counted against the ticks due, and the time spent in four
  * calls of the match loop.
  */
@@ -733,9 +740,22 @@ static volatile LONG g_tick_thread, g_tick_stop;
 static int g_nlsc;
 
 
+static volatile LONG g_precise;            /* 1 = our tick thread and millisecond clock are in force */
+static volatile LONG g_step_lock;          /* 1 = the step lock is on (below) */
+static MMRESULT (WINAPI *o_timeSetEvent)(UINT, UINT, LPTIMECALLBACK, DWORD_PTR, UINT);
+static MMRESULT (WINAPI *o_timeKillEvent)(UINT);
+
 static DWORD WINAPI h_GetTickCount(void)
 {
+    if (!g_precise) return o_GetTickCount();
     return g_tick_base + (DWORD)(LONGLONG)g_time.now_ms();
+}
+
+/* the precise clock on or off; on starts from the value the system clock has now, so the game sees no jump */
+static void precise_set(int on)
+{
+    if (on && !g_precise) g_tick_base = o_GetTickCount() - (DWORD)(LONGLONG)g_time.now_ms();
+    InterlockedExchange(&g_precise, on ? 1 : 0);        /* off: our thread hands the tick back to a winmm timer and ends */
 }
 
 static DWORD WINAPI tick_thread(LPVOID unused)
@@ -761,6 +781,11 @@ static DWORD WINAPI tick_thread(LPVOID unused)
             if (SetWaitableTimer(timer, &due, 0, NULL, NULL, FALSE)) WaitForSingleObject(timer, 100);
         }
         if (g_tick_stop || !cb) break;
+        if (!g_precise) {                    /* switched off: the game's own chain of one-shot timers takes over again */
+            o_timeSetEvent(1, 1, (LPTIMECALLBACK)cb, g_tick_user, TIME_ONESHOT);
+            g_log.line("TimerFix: off, the tick is the game's own winmm timer again");
+            break;
+        }
         before = g_nlsc ? *kTickCounter : 0;
         cb(1, 0, g_tick_user, 0, 0);
         /* the game's thread must have counted this tick before the next is given (a held clock counts none) */
@@ -775,7 +800,7 @@ static DWORD WINAPI tick_thread(LPVOID unused)
 
 static MMRESULT WINAPI h_timeSetEvent(UINT delay, UINT res, LPTIMECALLBACK cb, DWORD_PTR user, UINT flags)
 {
-    (void)delay; (void)res; (void)flags;
+    if (!g_precise) return o_timeSetEvent(delay, res, cb, user, flags);
     g_tick_user = user;
     g_tick_cb = (tick_cb)cb;
     if (!InterlockedExchange(&g_tick_thread, 1)) {
@@ -787,9 +812,535 @@ static MMRESULT WINAPI h_timeSetEvent(UINT delay, UINT res, LPTIMECALLBACK cb, D
 
 static MMRESULT WINAPI h_timeKillEvent(UINT id)
 {
-    (void)id;
+    if (!g_precise) return o_timeKillEvent(id);
     g_tick_stop = 1;
     return TIMERR_NOERROR;
+}
+
+/*
+ * [core] FrameLog=1 (Debug; Release 4, spike S4.1): the frame record. One row per frame the game shows
+ * through its page flip (0x419B11), in logs\<session>\frames.csv. Times are the performance counter in
+ * microseconds.
+ *   t_us     when the game called its page flip
+ *   flip_us  how long the flip took (the wrapper's frame rate limit and Present are inside it; not the step lock)
+ *   tick     the game's 1/120 s tick count (0x8C0EBC) at that moment
+ *   gtick    the game clock (ticks, less pauses) the match loop last took its time step from
+ *   steps    the 1/60 s simulation steps the match loop asked for since the frame before (0x60FE60; the
+ *            same sum as the game's: ticks x 60 / tick rate, the remainder carried, 10 at most)
+ *   passes   how many times the match loop took a time step since the frame before (0 = not in play:
+ *            menus, pause, loading)
+ *   mode     pacing: 0 as 0.2.0, 1 the precise clock (TimerFix), 2 the step lock (StepLock)
+ *            (Debug: Ctrl+F9 goes round the three during play)
+ *   slip     step lock: ticks the real clock is ahead of what the time step has been told (late frames)
+ *   gap_us   from the end of the flip before to this frame's time step
+ *   resyncs  step lock: how many times so far the slip passed its limit and the time step caught up
+ * then the wrapper's part, handed over from inside its Flip (zeros if the flip did not reach it):
+ *   d_t_us      when the Flip reached the wrapper
+ *   pace_us     the wait of the frame rate limit (MaxFps)
+ *   present_us  from the end of that wait to the return of Present
+ *   vblank_us   the desktop compositor's last screen refresh (DwmGetCompositionTimingInfo), after Present
+ *   refresh     the compositor's count of screen refreshes at that moment
+ *   period_ns   the length of one screen refresh, in nanoseconds
+ *   pc, prc, src, sync_us   DXGI's frame statistics: Presents made, the refresh the last one was shown
+ *               at, the refresh the statistics were taken at and its time
+ *   flags       1 = the compositor answered, 2 = DXGI answered
+ *   maxfps      the frame rate limit in force (Debug: Ctrl+F10 switches between 60 and 120 during play)
+ * A frame with 0 steps shows the picture before again and one with 2 jumps a step (the judder of the 98
+ * fix, its StepLock, in numbers); frames that share a screen refresh or miss one are uneven however even
+ * the steps are (its DisplayLock and QueueSkip).
+ *
+ * The wrapper finds the core through a CoreLink (common/nba2001_link.h), so neither module gains an
+ * import or an export.
+ */
+/*
+ * The step lock ([core] StepLock=1; Release 4). The match loop turns the ticks that have passed since its
+ * last pass into 1/60 s steps (0x60FE60) and draws one frame per pass. Frames are held to MaxFps by the
+ * performance counter, ticks come from a Windows timer in bursts, and the two drift past each other: a
+ * frame that sees one tick holds no new step and shows the picture before again, the next sees three and
+ * jumps two steps. That is uneven motion at a perfectly steady frame rate (measured in ultnbalive98, whose
+ * StepLock held each frame for the clock instead).
+ * Here the frame rate limit keeps the time and the lock keeps the count: while play runs on from one frame
+ * to the next and the limit is 60 (or 120, or 30) a second, the time step is told that exactly one frame's
+ * worth of ticks has passed (2 at 60, 1 at 120, 4 at 30) instead of what the clock read, so every frame at
+ * 60 moves the game on by exactly one step. How far the real clock has run ahead of the count (the slip:
+ * frames that came late) is carried; past six ticks the time step is told the real clock's ticks once, so
+ * a machine that cannot hold the frame rate still plays at full speed. A clock that falls behind the
+ * count (the game's timer loses ticks, never gains them) is let go, and one that stands still (held by
+ * the game) stops the count. The game clock itself is not changed: only what this one reader is told.
+ */
+constexpr int kFlCore = 10, kFlDisplay = 12, kSlipMost = 6;
+static FrameRecorder g_frames;
+static CoreLink g_link;
+static void *fl_flip_ret __asm__("_fl_flip_ret") __attribute__((used));
+static LONGLONG g_fl_t0, g_fl_end, g_fl_gap_us, g_fl_disp[kFlDisplay];
+static LONG g_fl_steps, g_fl_passes, g_fl_slip, g_fl_resyncs;
+static DWORD g_fl_gtick, g_fl_told, g_fl_off;
+static int g_fl_still;
+static int g_fl_running;                                  /* the frame before was drawn in play, by one pass of the match loop */
+extern void *fl_addr[2] __asm__("_fl_addr");              /* the two thunks below: labels local to this file */
+static void __cdecl fl_flip_enter(void) __asm__("_fl_flip_enter") __attribute__((used));
+static void __cdecl fl_flip_leave(void) __asm__("_fl_flip_leave") __attribute__((used));
+static DWORD __cdecl fl_step_note(BYTE *match, DWORD now) __asm__("_fl_step_note") __attribute__((used));
+
+static LONGLONG fl_qpc_us(void)                           /* the performance counter in microseconds, as the wrapper's times */
+{
+    LARGE_INTEGER t;
+    LONGLONG f = g_time.ticks_per_second();
+    QueryPerformanceCounter(&t);
+    return t.QuadPart / f * 1000000 + t.QuadPart % f * 1000000 / f;
+}
+
+static void __cdecl fl_flip_enter(void) { g_fl_t0 = fl_qpc_us(); }
+static void __cdecl fl_flip_leave(void)
+{
+    LONGLONG v[kFlCore + kFlDisplay];
+    int i;
+    g_fl_end = fl_qpc_us();
+    if (g_frames.on()) {
+        v[0] = g_fl_t0; v[1] = g_fl_end - g_fl_t0; v[2] = *kTickCounter; v[3] = g_fl_gtick; v[4] = g_fl_steps; v[5] = g_fl_passes;
+        v[6] = g_link.pace_mode; v[7] = g_fl_slip; v[8] = g_fl_gap_us; v[9] = g_fl_resyncs;
+        for (i = 0; i < kFlDisplay; i++) { v[kFlCore + i] = g_fl_disp[i]; g_fl_disp[i] = 0; }
+        g_frames.add(v);
+    }
+    g_fl_running = g_fl_passes == 1;
+    g_fl_steps = 0; g_fl_passes = 0;
+}
+/*
+ * Called in place of the game clock read at the top of the match loop's time step, with what the clock
+ * read; what it returns is what the time step is told.
+ */
+static DWORD __cdecl fl_step_note(BYTE *match, DWORD now)
+{
+    DWORD rate = *kTickRate ? *kTickRate : 120, steps, tell = now;
+    LONG fps = g_link.max_fps;
+    if (g_step_lock && g_fl_running && !g_fl_passes && fps > 0 && rate % (DWORD)fps == 0) {
+        DWORD want = g_fl_told + rate / (DWORD)fps;           /* one frame's worth of ticks on from what was told last */
+        LONG slip = (LONG)(now + g_fl_off - want);            /* how far the real clock is ahead of that */
+        g_fl_still = now == g_fl_gtick ? g_fl_still + 1 : 0;
+        if (g_fl_still >= 3) { tell = g_fl_told; slip = 0; }  /* the game clock stands still (held by the game): so does the count */
+        else if (slip > kSlipMost) { tell = want + (DWORD)slip; slip = 0; g_fl_resyncs++; }    /* frames came late: catch up with the clock */
+        else tell = want;
+        if (slip < 0) slip = 0;                               /* the clock lost time against the frames: let it go */
+        g_fl_off = tell + (DWORD)slip - now;                  /* so that slip is measured from here next time */
+        g_fl_slip = slip;
+    } else { g_fl_slip = 0; g_fl_off = 0; g_fl_still = 0; }
+    steps = (*(DWORD *)(match + 0xA4) + (tell - *(DWORD *)(match + 0xA8)) * 60) / rate;
+    g_fl_steps += steps > 10 ? 10 : (LONG)steps;
+    if (!g_fl_passes) g_fl_gap_us = fl_qpc_us() - g_fl_end;
+    g_fl_passes++;
+    g_fl_gtick = now;
+    g_fl_told = tell;
+    return tell;
+}
+/* the wrapper's part of the row being made (called from its Flip, on the main thread) */
+static void __cdecl fl_display(const LONGLONG *v)
+{
+    int i;
+    for (i = 0; i < kFlDisplay; i++) g_fl_disp[i] = v[i];
+}
+/* Debug, the pacing test key (Ctrl+F9, seen by the wrapper): original -> precise clock -> step lock */
+static void __cdecl fl_pace_key(void)
+{
+    static const char *const name[3] = { "0: as 0.2.0 (the game's own clock, frame rate limit)", "1: precise clock (TimerFix)", "2: step lock (StepLock), the game's own clock" };
+    LONG mode = (g_link.pace_mode + 1) % 3;
+    precise_set(mode == 1);
+    InterlockedExchange(&g_step_lock, mode == 2);
+    g_link.pace_mode = mode;
+    g_log.line("pacing mode %s (Ctrl+F9)", name[mode]);
+}
+__asm__(".text\n_fl_flip:\n"
+    "    popl _fl_flip_ret\n    pushal\n    call _fl_flip_enter\n    popal\n"
+    "    movl $0x00418730, %eax\n    call *%eax\n"
+    "    pushal\n    call _fl_flip_leave\n    popal\n    pushl _fl_flip_ret\n    ret\n"
+    "_fl_step:\n"
+    "    movl $0x0046CA20, %eax\n    call *%eax\n"
+    "    pushl %eax\n    pushl %esi\n    call _fl_step_note\n    addl $8, %esp\n    ret\n"
+    ".data\n_fl_addr:\n    .long _fl_flip\n    .long _fl_step\n.text\n");
+
+/* the page flip and the match loop's time step pass through us: for the step lock, and for the frame record */
+static void frame_hooks(int record, int keys)
+{
+    static const BYTE flip[5] = { 0xE8, 0x1A, 0xEC, 0xFF, 0xFF }, step[5] = { 0xE8, 0xB4, 0xCB, 0xE5, 0xFF };
+    if (record && !g_frames.start(g_exe_dir, "frames.csv",
+            "t_us,flip_us,tick,gtick,steps,passes,mode,slip,gap_us,resyncs,d_t_us,pace_us,present_us,vblank_us,refresh,period_ns,pc,prc,src,sync_us,flags,maxfps",
+            kFlCore + kFlDisplay)) { g_log.line("FrameLog: could not start the frame record"); record = 0; }
+    g_link.frame_row = record ? fl_display : NULL;
+    g_link.pace_key = keys ? fl_pace_key : NULL;
+    g_link.pace_mode = g_step_lock ? 2 : g_precise ? 1 : 0;
+    patch_call(0x00419B11, flip, fl_addr[0], "the page flip passes through the core (step lock, frame record)");
+    patch_call(0x0060FE67, step, fl_addr[1], "the match loop's time step passes through the core (step lock, frame record)");
+}
+
+/* ------------------------------------------------------------------------- */
+/* widescreen matches                                                        */
+/* ------------------------------------------------------------------------- */
+/*
+ * [core] Widescreen=1 (default; Release 5, spike S5.1). The game draws a match in the display its details
+ * hold (0x7684F8: width +0x1BC, height +0x1D8), the one source of its viewport, its aspect and its 2D. Its
+ * menus are always 640x480. When the game applies its in-game settings (0x4153F0, 0x415410) and the screen
+ * is wider than 4:3, the width in the details becomes the width of the screen's shape at that height (854
+ * for 480 lines on a 16:9 screen), which the wrapper offers as a display mode; the settings block the game
+ * keeps and saves (0x769148) still holds the 4:3 width, because the copy back (0x4153A0) is made narrow.
+ * The game's projection keeps the horizontal field of view and takes the vertical one from the picture's
+ * shape, so a wider picture alone would lose the top and bottom. The two calls that set the perspective
+ * (0x445BC1 for drawing, 0x445D1F for world-to-screen) and the older camera's (0x445B43) therefore get a
+ * wider angle: the 4:3 picture's height is kept and width is added (Hor+).
+ */
+static volatile DWORD *const kDetailsWidth = (volatile DWORD *)0x007686B4;
+static volatile DWORD *const kDetailsHeight = (volatile DWORD *)0x007686D0;
+static int g_wide_on, g_wide_framing = 1, g_wide_shift = 1;
+static void wide_flush_fwd(void);
+static int g_wide_edges;                       /* [core] WideOverlays=screen: the match overlays are laid out for the whole wide picture */
+static DWORD g_wide_w, g_wide_narrow;          /* the width we put into the details, and the 4:3 width it replaced */
+static DWORD g_wide_hud_w = 640;               /* the width the match overlays are laid out for */
+static DWORD g_wide_edge_w = 640;              /* for an overlay that belongs at the picture's own right edge: the width that puts it there once the wrapper has moved it */
+
+static void wide_widen(void)
+{
+    DWORD w = *kDetailsWidth, h = *kDetailsHeight, ww;
+    /* A wide size in the game's own setting (the wrapper lists the wide sizes, so the game's resolution menu
+       offers them, and one chosen there is saved to details.cfg: a test PC, 6 Dec 2026, 2134x1200 saved and a
+       wide match with Widescreen=0). The game's setting is always taken as the 4:3 size of that height. */
+    if (h && w * 3 > h * 4 + 4) {
+        static DWORD said;
+        if (said != w) { said = w; g_log.line("widescreen: the game's setting %lux%lu is a wide size, taken as %lux%lu", w, h, h * 4 / 3, h); }
+        *kDetailsWidth = w = h * 4 / 3;
+    }
+    g_wide_hud_w = g_wide_edge_w = w;
+    if (!g_wide_on || w * 3 != h * 4) return;
+    ww = wide_width(h, (DWORD)g_link.screen_w, (DWORD)g_link.screen_h);
+    if (ww <= w) return;
+    g_wide_edge_w = ww - (ww - w) / 2;
+    if (g_wide_edges) g_wide_hud_w = ww;       /* (the "Live from" screen keeps g_wide_edge_w: it is always drawn in the middle, see wide_overlays) */
+    if (ww != g_wide_w) g_log.line("widescreen: the match display is %lux%lu (the game's setting is %lux%lu)", ww, h, w, h);
+    g_wide_narrow = w; g_wide_w = ww;
+    *kDetailsWidth = ww;
+}
+/* in place of 0x4146D0 at 0x4153FA and 0x41541A: the in-game settings block is copied into the details */
+static void __fastcall wide_apply(void *details, void *edx, void *block)
+{
+    (void)edx;
+    ((void (__fastcall *)(void *, void *, void *))0x004146D0)(details, NULL, block);
+    wide_widen();
+}
+/* the same in the three routines that change one in-game setting (0x414930, 0x414990, 0x414F50): they copy the
+   block into the details, change it, copy it back, and apply it at once when the match view is the one shown */
+static void __fastcall wide_apply_one(void *details, void *edx, void *block)
+{
+    void *gfx = ((void *(__cdecl *)(void))0x004190C0)();
+    (void)edx;
+    ((void (__fastcall *)(void *, void *, void *))0x004146D0)(details, NULL, block);
+    if (!((BYTE (__fastcall *)(void *))0x00419C30)(gfx)) wide_widen();
+}
+/* in place of 0x4146D0 at 0x41543A: the front-end settings (640x480) are copied into the details */
+static void __fastcall wide_apply_menus(void *details, void *edx, void *block)
+{
+    (void)edx;
+    ((void (__fastcall *)(void *, void *, void *))0x004146D0)(details, NULL, block);
+    g_wide_hud_w = g_wide_edge_w = *kDetailsWidth;
+}
+/* in place of 0x413B40 (0x4153AA and the three routines above): the details are copied back into the in-game block */
+static void __fastcall wide_store(void *block, void *edx, void *details)
+{
+    DWORD w = *kDetailsWidth, h = *kDetailsHeight;
+    int wide = h && w * 3 > h * 4 + 4;             /* ours, or a wide size from the game's own menu or details.cfg */
+    (void)edx;
+    if (wide) *kDetailsWidth = h * 4 / 3;
+    ((void (__fastcall *)(void *, void *, void *))0x00413B40)(block, NULL, details);
+    if (wide && g_wide_w && w == g_wide_w) *kDetailsWidth = g_wide_w;
+}
+/* in place of 0x4146D0 at 0x41523B: the block is copied into the details, which are then saved (details.cfg) */
+static void __fastcall wide_apply_save(void *details, void *edx, void *block)
+{
+    DWORD w, h;
+    (void)edx;
+    ((void (__fastcall *)(void *, void *, void *))0x004146D0)(details, NULL, block);
+    w = *kDetailsWidth; h = *kDetailsHeight;
+    if (h && w * 3 > h * 4 + 4) *kDetailsWidth = h * 4 / 3;
+}
+/* the horizontal angle (radians, whole) that keeps a 4:3 picture's height in a picture of this shape */
+__attribute__((optimize("unsafe-math-optimizations"))) static double wide_angle(double angle, double aspect)
+{
+    return 2.0 * __builtin_atan(__builtin_tan(angle * 0.5) * aspect * 0.75);
+}
+static void __fastcall wide_perspective(void *view, void *edx, float fov, float aspect, float znear, float zfar)
+{
+    (void)edx;
+    if (g_wide_on && aspect > 1.34f) fov = (float)(wide_angle(fov * 0.017453292519943295, aspect) * 57.29577951308232);
+    ((void (__fastcall *)(void *, void *, float, float, float, float))0x005DC310)(view, NULL, fov, aspect, znear, zfar);
+}
+static void __cdecl wide_oldcam(int x, int y, int w, int h, float znear, float zfar, float half_revs)
+{
+    if (g_wide_on && h > 0 && w * 3 > h * 4 + 4)
+        half_revs = (float)(wide_angle(half_revs * 12.566370614359172, (double)w / h) / 12.566370614359172);
+    ((void (__cdecl *)(int, int, int, int, float, float, float))0x005D1E40)(x, y, w, h, znear, zfar, half_revs);
+}
+
+/*
+ * The match overlays (score, clocks, stat boxes, menus over the arena) are laid out from the left edge for a
+ * picture 4:3 of the display's height. They are all drawn by one routine (0x611DC0, reached through the table
+ * entry at 0x716100). While it runs the wrapper moves what it is given to the right by half the added width,
+ * so the overlays keep their 4:3 layout in the middle of a wide picture. The game batches what it draws, so
+ * the batch is sent off (0x5D6760) before and after. Some overlays place themselves from the right edge
+ * (the stat boxes) or use the width in other ways (the player's name under him): the twenty places where
+ * the overlay code reads the display's width (mov ecx or edx, [details+0x1BC], 0x61DE1E to 0x62BF4A) read
+ * g_wide_hud_w instead, the 4:3 width for the display's height.
+ */
+/* everything drawn so far goes to the wrapper now: the exe's own batch (0x5D6760), then what its renderer
+   dx7z.dll still holds (flushwindow, its entry in the exe's table at 0x8C2764). Without the second, triangles
+   dx7z was still holding crossed the line: the last of the overlays were drawn after the shift was taken away
+   again (a shot clock digit beside its box, replay text left of its box; found in a PC test of build 2050). */
+static void wide_flush(void);
+static void wide_flush_fwd(void) { wide_flush(); }
+static void wide_flush(void)
+{
+    void (__stdcall *flushwindow)(void) = *(void (__stdcall **)(void))0x008C2764;
+    ((void (__cdecl *)(void))0x005D6760)();
+    if (flushwindow) flushwindow();
+}
+/* Debug, WideViewTest=1: which of the overlay routine's seven layers holds what. Each layer in turn is drawn
+   moved to the middle for two seconds; the log says which. */
+static int g_wide_view_test;
+static void __fastcall wide_view(void *view, void *edx, void *arg)
+{
+    static const uint32_t ret[] = { 0x00611DE1, 0x00611E08, 0x00611E3A, 0x00611E55, 0x00611E61, 0x00611E76, 0x00611E90 };
+    static int last = -1;
+    uint32_t back = (uint32_t)(uintptr_t)__builtin_return_address(0);
+    int i, slot = (int)((GetTickCount() / 2000) % 7), mine = -1;
+    DWORD w = *kDetailsWidth, h = *kDetailsHeight;
+    (void)edx;
+    for (i = 0; i < 7; i++) if (ret[i] == back) mine = i;
+    if (slot != last) { last = slot; g_log.line("widescreen test: layer %d is the one moved now", slot); }
+    wide_flush_fwd();
+    g_link.shift_x = mine == slot && w * 3 > h * 4 ? (LONG)(w - h * 4 / 3) / 2 : 0;
+    ((void (__fastcall *)(void *, void *, void *))0x00426D90)(view, NULL, arg);
+    wide_flush_fwd();
+    g_link.shift_x = 0;
+}
+
+/* The first of the overlay routine's seven layers (the call at 0x611DDC) holds the presentation screens, laid out
+   from fixed places for a 640-wide picture ("Live from" before the tip-off; found with Debug WideViewTest). With
+   WideOverlays=screen everything else is laid out for the whole width and not moved; this layer still is, so
+   its banner stays in the middle and its corner art (g_wide_edge_w) reaches the picture's corner. */
+static LONG g_wide_mid;
+static void __fastcall wide_first_layer(void *view, void *edx, void *arg)
+{
+    (void)edx;
+    if (g_wide_edges && g_wide_mid && g_wide_shift) {
+        wide_flush_fwd();
+        g_link.shift_x = g_wide_mid;
+        ((void (__fastcall *)(void *, void *, void *))0x00426D90)(view, NULL, arg);
+        wide_flush_fwd();
+        g_link.shift_x = 0;
+    } else ((void (__fastcall *)(void *, void *, void *))0x00426D90)(view, NULL, arg);
+}
+
+static void __fastcall wide_overlays(void *self, void *edx, void *arg)
+{
+    DWORD w = *kDetailsWidth, h = *kDetailsHeight;
+    LONG shift = g_wide_w && w == g_wide_w && w * 3 > h * 4 ? (LONG)(w - h * 4 / 3) / 2 : 0;
+    (void)edx;
+    wide_flush();                                     /* what is drawn so far is 3D */
+    g_link.overlays = 1;                              /* the wrapper's sharpening and smoothing of the 3D happen here */
+    g_wide_mid = shift;
+    if (g_wide_edges) shift = 0;                      /* WideOverlays=screen: laid out for the whole width, nothing to move (but see wide_first_layer) */
+    g_link.shift_x = g_wide_shift ? shift : 0;
+    ((void (__fastcall *)(void *, void *, void *))0x00611DC0)(self, NULL, arg);
+    wide_flush();
+    g_link.shift_x = 0;
+    g_link.overlays = 0;
+}
+
+/*
+ * The cameras that follow the play (0x432C00 to 0x433F00 and the camera classes' own code) project points
+ * to the screen with 0x433870 and compare the result with a 640x480 picture (the literals at 0x6EC784 and
+ * 0x6EC780, and margins in those units). 0x433870 itself turns its pixels into those units over the whole
+ * viewport (its end, 0x433991: (x - left) * 640 / width), so in a wide picture 0 and 640 are the picture's
+ * own edges and the cameras would let the play run out to them before following. Here the result is
+ * stretched about the middle by the picture's shape over 4:3, so 0 and 640 are the edges of the 4:3 middle
+ * again: the cameras move exactly as in a 4:3 picture, and the added width shows more at both sides.
+ * (Until build 2050 this took 0x433870's result for pixels and moved it left by half the added width: the
+ * cameras then sat too far left, and the right end of the court ran off the picture. Found in a PC test.)
+ */
+static DWORD __fastcall wide_frame_point(void *cam, void *edx, void *world, float *out)
+{
+    DWORD r = ((DWORD (__fastcall *)(void *, void *, void *, float *))0x00433870)(cam, NULL, world, out);
+    DWORD w = *kDetailsWidth, h = *kDetailsHeight;
+    (void)edx;
+    if (g_wide_on && g_wide_framing && h && w * 3 > h * 4)
+        out[0] = (out[0] - 320.0f) * ((float)w * 3.0f / ((float)h * 4.0f)) + 320.0f;
+    return r;
+}
+
+/* the overlay routine passes through us whatever the settings: the wrapper needs to know where the 3D ends */
+static void overlays_setup(void)
+{
+    void **slot = (void **)0x00716100;
+    DWORD old;
+    if (*slot == (void *)0x00611DC0 && VirtualProtect(slot, 4, PAGE_READWRITE, &old)) {
+        *slot = (void *)wide_overlays;
+        VirtualProtect(slot, 4, old, &old);
+        g_log.line("fix: the match overlays pass through the core (kept 4:3 in a wide match; the 3D ends here): on");
+    } else g_log.line("fix: the match overlays' table entry at 0x716100 is not what was expected, left alone");
+}
+
+static void wide_setup(void)
+{
+    static const uint32_t frame[] = { 0x00432C69, 0x00432F40, 0x004332F1, 0x00433304, 0x00433692, 0x004336CE, 0x00433EB1,
+                                      0x0044F4BB, 0x00451F0C, 0x00454A4A, 0x00454A5B, 0x00454E78, 0x00454E87 };
+    static const uint32_t width[] = { 0x0061DE1E, 0x0061E3C4, 0x0061E82D, 0x0061F354, 0x0061FE01, 0x0062064D, 0x00620B7B, 0x00620F08, 0x00621626, 0x006219A1,
+                                      0x00621C7C, 0x00622306, 0x00622781, 0x00622B3C, 0x00622E99, 0x006233A3, 0x0062400F, 0x00624F95, 0x00625E1C, 0x0062BF4A };
+    DWORD old;
+    static const struct { uint32_t at; BYTE code[5]; void *to; const char *what; } h[] = {
+        { 0x004153FA, { 0xE8, 0xD1, 0xF2, 0xFF, 0xFF }, (void *)wide_apply, "in-game settings applied (no mode change)" },
+        { 0x0041541A, { 0xE8, 0xB1, 0xF2, 0xFF, 0xFF }, (void *)wide_apply, "in-game settings applied (mode change)" },
+        { 0x0041493A, { 0xE8, 0x91, 0xFD, 0xFF, 0xFF }, (void *)wide_apply_one, "one setting changed (1)" },
+        { 0x0041499A, { 0xE8, 0x31, 0xFD, 0xFF, 0xFF }, (void *)wide_apply_one, "one setting changed (2)" },
+        { 0x00414F5A, { 0xE8, 0x71, 0xF7, 0xFF, 0xFF }, (void *)wide_apply_one, "details applied" },
+        { 0x0041543A, { 0xE8, 0x91, 0xF2, 0xFF, 0xFF }, (void *)wide_apply_menus, "menu settings applied" },
+        { 0x004153AA, { 0xE8, 0x91, 0xE7, 0xFF, 0xFF }, (void *)wide_store, "in-game settings kept 4:3 (frame)" },
+        { 0x00414952, { 0xE8, 0xE9, 0xF1, 0xFF, 0xFF }, (void *)wide_store, "in-game settings kept 4:3 (1)" },
+        { 0x004149B2, { 0xE8, 0x89, 0xF1, 0xFF, 0xFF }, (void *)wide_store, "in-game settings kept 4:3 (2)" },
+        { 0x00414FFE, { 0xE8, 0x3D, 0xEB, 0xFF, 0xFF }, (void *)wide_store, "in-game settings kept 4:3 (details)" },
+        { 0x0041523B, { 0xE8, 0x90, 0xF4, 0xFF, 0xFF }, (void *)wide_apply_save, "settings saved 4:3" },
+        { 0x00445BC1, { 0xE8, 0x4A, 0x67, 0x19, 0x00 }, (void *)wide_perspective, "perspective for drawing" },
+        { 0x00445D1F, { 0xE8, 0xEC, 0x65, 0x19, 0x00 }, (void *)wide_perspective, "perspective for world-to-screen" },
+        { 0x00445B43, { 0xE8, 0xF8, 0xC2, 0x18, 0x00 }, (void *)wide_oldcam, "the older camera" } };
+    char what[96];
+    int i, ok = 1;
+    g_wide_on = g_settings.get_int("Widescreen", 1);
+    if (!g_wide_on) {                              /* the first eleven still: they keep the game's setting 4:3 */
+        for (i = 0; i < 11; i++) { _snprintf(what, sizeof what, "4:3: %s", h[i].what); patch_call(h[i].at, h[i].code, h[i].to, what); }
+        g_log.line("widescreen: off (Widescreen=0)");
+        return;
+    }
+    for (i = 0; i < (int)(sizeof h / sizeof h[0]); i++) {
+        _snprintf(what, sizeof what, "widescreen: %s", h[i].what);
+        ok &= patch_call(h[i].at, h[i].code, h[i].to, what);
+    }
+    for (i = 0; i < (int)(sizeof width / sizeof width[0]); i++) {         /* mov reg, [eax+0x1BC] becomes mov reg, [g_wide_hud_w] */
+        BYTE *at = (BYTE *)(uintptr_t)width[i];
+        /* the "Live from" screen at the start of a match (0x61F354, 0x61FE01) uses the width only for the corner art
+           with the EA Sports logo at the bottom right: that goes to the picture's own corner (6 Dec 2026) */
+        void *var = width[i] == 0x0061F354 || width[i] == 0x0061FE01 ? &g_wide_edge_w : &g_wide_hud_w;
+        if (at[0] == 0x8B && (at[1] == 0x88 || at[1] == 0x90) && at[2] == 0xBC && at[3] == 0x01 && !at[4] && !at[5] && VirtualProtect(at, 6, PAGE_EXECUTE_READWRITE, &old)) {
+            at[1] = at[1] == 0x88 ? 0x0D : 0x15;
+            memcpy(at + 2, &var, 4);
+            VirtualProtect(at, 6, old, &old);
+        } else { ok = 0; g_log.line("fix: widescreen: the code at 0x%08lx is not what was expected, left alone", (unsigned long)width[i]); }
+    }
+    FlushInstructionCache(GetCurrentProcess(), NULL, 0);
+    g_wide_framing = (int)g_settings.get_int("WideFraming", 1);
+    g_wide_shift = (int)g_settings.get_int("WideShift", 1);
+    if (NBA2001_DEBUG && g_settings.get_int("WideViewTest", 0)) {
+        static const uint32_t at[] = { 0x00611DDC, 0x00611E03, 0x00611E35, 0x00611E50, 0x00611E5C, 0x00611E71, 0x00611E8B };
+        for (i = 0; i < 7; i++) {
+            BYTE code[5] = { 0xE8 };
+            int32_t rel = (int32_t)(0x00426D90 - (at[i] + 5));
+            memcpy(code + 1, &rel, 4);
+            patch_call(at[i], code, (void *)wide_view, "widescreen test: an overlay layer");
+        }
+        g_wide_view_test = 1;
+    } else {
+        static const BYTE code[5] = { 0xE8, 0xAF, 0x4F, 0xE1, 0xFF };      /* call 0x426D90 at 0x611DDC */
+        patch_call(0x00611DDC, code, (void *)wide_first_layer, "widescreen: the presentation layer of the overlays");
+    }
+    {   /* WideOverlays=screen (default since build 20261206.1000, the project's choice at the final check): the score, clocks and
+           boxes are laid out for the whole picture, so what sits at an edge sits at the screen's edge;
+           4:3: they keep their original places in the middle of a wide match */
+        char t[16];
+        g_settings.get_text("WideOverlays", "screen", t, sizeof t);
+        g_wide_edges = (t[0] | 0x20) == 's' || (t[0] | 0x20) == 'e';
+        g_log.line("widescreen: match overlays laid out for %s", g_wide_edges ? "the whole picture (WideOverlays=screen)" : "the 4:3 middle");
+    }
+    for (i = 0; i < (int)(sizeof frame / sizeof frame[0]); i++) {
+        BYTE code[5] = { 0xE8 };
+        int32_t rel = (int32_t)(0x00433870 - (frame[i] + 5));
+        memcpy(code + 1, &rel, 4);
+        _snprintf(what, sizeof what, "widescreen: camera framing (%d)", i + 1);
+        ok &= patch_call(frame[i], code, (void *)wide_frame_point, what);
+    }
+    if (ok) return;
+    g_log.line("widescreen: not every hook went in; matches may be wrong (Widescreen=0 turns it off)");
+}
+
+/* ------------------------------------------------------------------------- */
+/* player distance detail                                                    */
+/* ------------------------------------------------------------------------- */
+/*
+ * [core] DistanceDetail=full (default) | auto | original (Release 5, spike S5.3; after ultnbalive98's).
+ * The game gives every player, bench player and referee a level of detail a to g (a the finest) each
+ * frame (0x427CD0, one caller 0x412B05): nearest first, by distance x zoom against a limit per level
+ * (r_lod.lodX.dist), with only so many places per level (r_lod.lodX.size: 4 at a, 7 at b) and a polygon
+ * budget on top (r_lod.detail<setting>, r_lod.maxcost). The values come from xgamelod.cfg and were made
+ * for 640x480; the routine reads them afresh every frame. Just before it runs we write them:
+ *   full      no limit by distance, 64 places at every level, no budget: each takes the finest level it has
+ *             (an object starts at a level by its kind; with places only at level a the game crashed going
+ *             into a match, so the other levels keep their places)
+ *   auto      distances, places at a and b, and budgets multiplied by the picture's height / 480
+ *   original  nothing is touched (no hook)
+ * The game's own values are kept (noticed again whenever its script has re-run), so auto always starts
+ * from them.
+ */
+static int g_lod_mode, g_lod_show;                       /* 0 original, 1 auto, 2 full; Debug ShowLod */
+static struct lodval { float wrote, orig; int has; } g_lod_f[7];
+static struct lodint { int wrote, orig, has; } g_lod_n[7], g_lod_cost[7];
+
+static float lod_f(struct lodval *k, float *var, float want_scale, float full)
+{
+    if (!k->has || *var != k->wrote) { k->orig = *var; k->has = 1; }           /* the script set it again */
+    k->wrote = k->orig <= 0 ? k->orig : g_lod_mode == 2 ? full : k->orig * want_scale;      /* -1 = no limit: left */
+    *var = k->wrote;
+    return k->wrote;
+}
+static void lod_n(struct lodint *k, int *var, float want_scale, int full)
+{
+    if (!k->has || *var != k->wrote) { k->orig = *var; k->has = 1; }
+    k->wrote = g_lod_mode == 2 ? full : (int)((float)k->orig * want_scale);
+    *var = k->wrote;
+}
+static void __fastcall lod_update(void *mgr, void *edx, void *camera)
+{
+    BYTE **rows = *(BYTE ***)0x0076D928;
+    DWORD h = g_link.screen_h ? (DWORD)g_link.screen_h : *kDetailsHeight;
+    float k = h > 480 ? (float)h / 480.0f : 1.0f;
+    int i;
+    (void)edx;
+    if (rows && g_lod_mode) {
+        for (i = 0; i < 7; i++) {
+            if (!rows[i]) continue;
+            lod_f(&g_lod_f[i], (float *)(rows[i] + 0x4C), k, 1.0e6f);
+            lod_n(&g_lod_n[i], (int *)(rows[i] + 0x68), i < 2 ? k : 1.0f, 64);
+        }
+        lod_n(&g_lod_cost[6], (int *)0x0076D8EC, k, 100000000);                 /* r_lod.maxcost */
+        for (i = 0; i < 6; i++) {
+            BYTE *v = *(BYTE **)(uintptr_t)(0x0076D984 + 4 * i);
+            if (v) lod_n(&g_lod_cost[i], (int *)(v + 0x18), k, 100000000);     /* r_lod.detailminimum ... detailmaximum */
+        }
+    }
+    ((void (__fastcall *)(void *, void *, void *))0x00427CD0)(mgr, NULL, camera);
+    if (NBA2001_DEBUG && g_lod_show) {                    /* Debug, ShowLod=1: how many objects each level holds, now and then */
+        static DWORD calls;
+        *(BYTE *)0x00898F98 = 1;                          /* r_showlod: the level in place of the player's name */
+        if (rows && ++calls % 300 == 1) {
+            BYTE *t = *(BYTE **)((BYTE *)mgr + 0x18);     /* the manager's table: 0x20 bytes a level, objects held at +8, places at +0xC */
+            int n[7], cap[7], levels = *(int *)mgr;
+            for (i = 0; i < 7; i++) { n[i] = t && i < levels ? *(int *)(t + i * 0x20 + 8) : -1; cap[i] = t && i < levels ? *(int *)(t + i * 0x20 + 0xC) : -1; }
+            g_log.line("distance detail: objects at levels a to g: %d %d %d %d %d %d %d; places %d %d %d %d %d %d %d; cost %d", n[0], n[1], n[2], n[3], n[4], n[5], n[6],
+                       cap[0], cap[1], cap[2], cap[3], cap[4], cap[5], cap[6], *(int *)0x0076D908);
+        }
+    }
+}
+
+static void lod_setup(void)
+{
+    static const BYTE code[5] = { 0xE8, 0xC6, 0x51, 0x01, 0x00 };
+    char v[16];
+    g_settings.get_text("DistanceDetail", "full", v, sizeof v);
+    g_lod_mode = !_stricmp(v, "original") ? 0 : !_stricmp(v, "auto") ? 1 : 2;
+    g_lod_show = NBA2001_DEBUG && g_settings.get_int("ShowLod", 0);
+    if (!g_lod_mode && !g_lod_show) { g_log.line("distance detail: original (the game's own limits)"); return; }
+    patch_call(0x00412B05, code, (void *)lod_update, g_lod_mode == 2 ? "distance detail: every player at full detail" : g_lod_mode ? "distance detail: limits scaled by the picture's height" : "distance detail: original, watched (ShowLod)");
 }
 
 /* calls in the match loop's running case (0x610179) and inside one frame (0x419B20, 0x4198A0), timed (TickLog) */
@@ -1114,6 +1665,48 @@ static DWORD WINAPI prof_thread(LPVOID arg)
     }
 }
 
+/* The right stick button of any pad switches the CRT filter between off and auto, at once, as in ultnbalive98.
+   It holds until the game is closed; the ini's CRT= is what the next start begins with. */
+static void link_crt_toggle(void)
+{
+    LONG now = g_link.crt_now;
+    g_link.crt_want = now > 0 ? 0 : 1;
+    g_log.line("pads: right stick button, CRT filter %s", now > 0 ? "off" : "auto");
+}
+
+static void __cdecl link_ddraw_text(const char *key, const char *def, char *out, int cap)
+{
+    static IniSection ini;         /* section [ddraw] */
+    static int ready;
+    if (!ready) { ini.init(g_exe_dir, "ddraw"); ready = 1; }
+    ini.get_text(key, def, out, cap);
+}
+
+/*
+ * [core] CardFix=1: the animated card between plays above 60 frames a second. Its animation (0x42D330) takes the
+ * game ticks since its last frame and turns them into sixtieths with a whole-number division, ticks * 60 / 120.
+ * At 60 frames a second a frame is two ticks, one sixtieth. At 120 it is one tick, which the division makes
+ * nothing: the card then moved only on the frames that happened to span two ticks, at about half speed and
+ * unevenly (on a test PC, 6 Dec 2026; the same in the record: 1 tick a frame 51% of the time, 2 ticks 23%).
+ * Above 60 the two clock reads of that routine (0x42D350, 0x42D380) are given the tick rounded down to a whole
+ * sixtieth, so no part of a sixtieth is lost: the card moves on every second frame, at its proper speed.
+ * At 60 and below nothing is changed.
+ */
+static DWORD __cdecl card_ticks(void)
+{
+    DWORD t = ((DWORD (__cdecl *)(void))0x0046CA20)(), per = *(const DWORD *)0x00727AE4 / 60;
+    LONG fps = g_link.max_fps;
+    if ((fps == 0 || fps > 60) && per > 1) t -= t % per;
+    return t;
+}
+static void card_setup(void)
+{
+    static const BYTE a[5] = { 0xE8, 0xCB, 0xF6, 0x03, 0x00 }, b[5] = { 0xE8, 0x9B, 0xF6, 0x03, 0x00 };
+    if (!g_settings.get_int("CardFix", 1)) { g_log.line("fix: the card between plays above 60 frames a second (CardFix): off"); return; }
+    patch_call(0x0042D350, a, (void *)card_ticks, "the card between plays above 60 frames a second (CardFix), 1");
+    patch_call(0x0042D380, b, (void *)card_ticks, "the card between plays above 60 frames a second (CardFix), 2");
+}
+
 static void clock_setup(HMODULE exe, int nlsc)
 {
     static const struct { uint32_t at; BYTE code[5]; void (*to)(void); } tw[kTwCount] = {
@@ -1132,17 +1725,34 @@ static void clock_setup(HMODULE exe, int nlsc)
         { 0x00419A6A, { 0xE8, 0xD1, 0xEB, 0xFF, 0xFF }, tw12 },
         { 0x00419B11, { 0xE8, 0x1A, 0xEC, 0xFF, 0xFF }, tw13 },
     };
-    int n;
+    int n, framelog, steplock;
     g_nlsc = nlsc;
-    if (g_settings.get_int("TimerFix", 0)) {
-        g_tick_base = GetTickCount();
+    framelog = NBA2001_DEBUG && nlsc && g_settings.get_int("FrameLog", 0);
+    steplock = nlsc && g_settings.get_int("StepLock", 1);
+    if (g_settings.get_int("TimerFix", 0) || framelog) {
         o_GetTickCount = (DWORD (WINAPI *)(void))ImportTable(exe).hook("KERNEL32.dll", "GetTickCount", (void *)h_GetTickCount);
-        if (ImportTable(exe).hook("WINMM.dll", "timeSetEvent", (void *)h_timeSetEvent) && ImportTable(exe).hook("WINMM.dll", "timeKillEvent", (void *)h_timeKillEvent))
-            g_log.line("fix: the game clock driven by the performance counter (TimerFix): on");
-        else g_log.line("fix: TimerFix: the exe's timer imports were not found, left alone");
+        *(void **)&o_timeSetEvent = ImportTable(exe).hook("WINMM.dll", "timeSetEvent", (void *)h_timeSetEvent);
+        *(void **)&o_timeKillEvent = ImportTable(exe).hook("WINMM.dll", "timeKillEvent", (void *)h_timeKillEvent);
+        if (o_GetTickCount && o_timeSetEvent && o_timeKillEvent) {
+            precise_set(g_settings.get_int("TimerFix", 0));
+            g_log.line("the game clock: precise clock (TimerFix) %s%s", g_precise ? "on" : "off", framelog ? "; Ctrl+F9 goes round the pacing modes" : "");
+        } else {
+            if (!o_GetTickCount) o_GetTickCount = GetTickCount;
+            g_log.line("fix: TimerFix: the exe's timer imports were not found, left alone");
+        }
     }
+    g_step_lock = steplock;
+    if (steplock) g_log.line("fix: every frame in play moves the game on by one step (StepLock): on");
+    g_link.size = sizeof g_link;
+    g_link.crt_want = -1;
+    g_link.ddraw_text = link_ddraw_text;
+    g_link.max_fps = 60;                                      /* until the wrapper's first Flip says */
+    core_link_publish(&g_link);
+    if (framelog || steplock) frame_hooks(framelog, framelog);
+    if (nlsc) { overlays_setup(); wide_setup(); lod_setup(); card_setup(); }
     if (NBA2001_DEBUG && nlsc && g_settings.get_int("TickLog", 0)) {
-        for (n = 0; n < kTwCount; n++) patch_call(tw[n].at, tw[n].code, (void *)tw[n].to, tw_name[n]);
+        for (n = 0; n < kTwCount; n++)
+            if (!((framelog || steplock) && tw[n].at == 0x00419B11)) patch_call(tw[n].at, tw[n].code, (void *)tw[n].to, tw_name[n]);   /* the step lock and the frame record have the flip */
         g_main_thread = GetCurrentThreadId();               /* the core is loaded on the game's main thread */
         o_Sleep = (void (WINAPI *)(DWORD))ImportTable(exe).hook("KERNEL32.dll", "Sleep", (void *)h_Sleep);
         if (!o_Sleep) o_Sleep = Sleep;

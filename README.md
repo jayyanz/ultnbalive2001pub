@@ -13,16 +13,19 @@ launcher and a set of DLLs sit next to the game and fix it in memory as it runs.
 
 *Screenshots from a development build of version 0.3.0 (widescreen, texture detail Maximum, 1920x1080).*
 
-Work in progress. Version 0.1.0 is a beta (preview); version 0.2.0 (Release 3) adds sound, game pads and rumble. So far:
+Work in progress. Version 0.1.0 is a beta (preview); version 0.2.0 (Release 3) adds sound, game pads and rumble;
+version 0.3.0 (Releases 4 and 5) adds even motion, widescreen matches and the graphics options. So far:
 
 **The installer** (`NBALive2001Setup.exe`).
 
-- Copies the full game (every component of the original setup) from your disc, a mounted ISO, or a
-  copy of the disc, into a folder of your choice. Portable: nothing is written to the registry, no
+- Copies the full game (every component of the original setup) from your disc, a disc image (`.iso`, or
+  `.cue` and `.bin`), or a copy of the disc, into a folder of your choice. Portable: nothing is written to the registry, no
   DirectX install, no shortcuts.
 - Asks for the NBA Live Series Center "NBA Live 2001 Windows 10 Fix" `nbawin.exe` (the retail exe with
   SafeDisc removed, for owners of the original disc, from [www.nba-live.com](https://www.nba-live.com)) and
   checks it by size and SHA-256. The disc's own exe is refused with an explanation.
+- Carries this release's own files (launcher, DLLs, settings, licences) and writes them into the game folder
+  after the disc, so one download is a complete install (from 0.3.0).
 
 **The game on Windows 11 with our own files** (Release 2, beta). A launcher
 (`NBALive2001.exe`), a core DLL (`nba2001core.dll`) and our own DirectX 7 on Direct3D 11 (`ddraw.dll`, in place
@@ -46,12 +49,30 @@ of dgVoodoo):
 - A pad button skips the intro movies, automatic replays and cut scenes.
 - The installer no longer copies the disc's `autorun` folder.
 
+**Even motion, display extras and graphics options** (Releases 4 and 5, version 0.3.0):
+
+- Matches fill a wide screen (the view is widened at the sides, nothing stretched); the score and clocks sit
+  at the screen's edges (`WideOverlays=4:3` keeps them in the middle), menus and front end stay 4:3 in the
+  middle. `Widescreen=0` gives 4:3 back.
+- Every player, bench player and referee at full detail at any distance (`DistanceDetail`).
+- The game's own Gamma slider works. The 3D follows the resolution chosen in the game's menu (640x480 there
+  means the screen's size).
+- The game's smaller texture copies are used for far surfaces, as the game asks (less shimmer).
+- The picture the game freezes at a camera cut is kept at full resolution.
+- Anisotropic (16x) and trilinear filtering and 4x MSAA on by default; in `nba2001fix.ini` also render
+  scale, a 32-bit depth buffer, edge smoothing, sharpening and debanding of the 3D, sharp or whole-number
+  scaling of the 2D art, and a CRT filter (also switched by a pad's right stick button).
+- Even motion in a match: every frame moves the game on by exactly one step (`StepLock`, on by default).
+- A window instead of full screen (`FullScreen=0`), centred and moved by its title bar.
+
 Start the game with `NBALive2001.exe`. Settings are in `nba2001fix.ini`; `docs/release-notes.md` has every
 change and setting.
 
 **Known problems.** In 0.1.0 a sound device is needed and game pads are not supported (both are Release 3's
 work). In 0.2.0 the menus are still for the mouse: on a pad, Cross goes forward and resumes from the pause
-menu, Circle goes back; full menu navigation by pad comes in the next release.
+menu, Circle goes back; full menu navigation by pad comes in the next release. In 0.3.0 edge smoothing,
+sharpening and debanding do not act on the Instant Replay screen, and the pad's CRT switch is not kept for
+the next start (set `CRT=` in the ini).
 
 Planned after that: pad menu navigation, and the rest of the ultnbalive98 feature set. See `src/README.md`.
 
@@ -67,10 +88,14 @@ game. No EA code, data or art, and no exe, is included in this project or its do
 
 ## Install
 
-1. Insert the disc or mount the ISO (or have a full copy of the disc in a folder).
+1. Insert the disc, or have its image (an `.iso`, or a `.cue` with its `.bin`) or a full copy of the disc in
+   a folder. An image does not need mounting: choose it with the **Image...** button.
 2. Run `NBALive2001Setup.exe`. It finds the disc drive by itself; choose the install folder and the
    NLSC `nbawin.exe` (it is picked up automatically if it sits next to the installer).
-3. Press Install. The full game is 606 files, about 545 MB. A log is written to `logs\install.log` in the install folder.
+3. Press Install. The full game is 606 files, about 545 MB, and the installer then writes our own files.
+   A log is written to `logs\install.log` in the install folder. Start the game with `NBALive2001.exe`.
+
+To update an existing install instead, copy the files of the Main zip into the game folder.
 
 Command line, for scripted installs and tests:
 `NBALive2001Setup.exe /source=<disc> /target=<folder> /exe=<nbawin.exe> /quiet [/overwrite]`
@@ -99,6 +124,9 @@ generated on the user's machine from their own files. See [CONTRIBUTING.md](CONT
 | Component | Licence | Licence file |
 |---|---|---|
 | SDL 3.2.26 (`src/third_party/SDL3.dll`, 32-bit, as built by libsdl.org; the same file as in ultnbalive98) | zlib | `src/third_party/SDL3-LICENSE.txt` |
+| CRT filter shaders: crt-hyllian (The DOSBox Staging Team, Hyllian, Tyrells; mask by hunterk, public domain) and vga-1080p (The DOSBox Staging Team), ported to HLSL in `src/ddraw/d3d11_render.inc`, as in ultnbalive98 | MIT | `src/third_party/CRT-SHADERS-LICENSE.txt` (shipped in every package) |
+| Sharpening after the published method of AMD FidelityFX CAS (contrast-adaptive sharpening); our own short shader, no AMD source file included | MIT (the method's reference code) | Notice here; https://github.com/GPUOpen-Effects/FidelityFX-CAS |
+| Edge smoothing after the published idea of FXAA (Timothy Lottes, NVIDIA); our own shader, no NVIDIA source included | None needed | Notice here |
 
 ## Licence
 

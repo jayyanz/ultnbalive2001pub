@@ -3,6 +3,109 @@
 Owned by the development chat. One section per release, written as the work is done and checked again at the
 release candidate. Every change is listed, original-game faults fixed included (decisions P5).
 
+## Releases 4 and 5: even motion, display extras and graphics options (version 0.3.0, build 20261206.1100)
+
+Status: finalised on 6 Dec 2026. Tested on two PCs: a desktop (3840x2160, 120 Hz, G-Sync) with the Debug
+builds of every candidate and the Main build of candidate 11 (every setting run at least once, the final
+checklist passed), and a Windows 11 handheld (1920x1080) with the Debug builds of candidates 12 and 13 (a
+match at 60 frames a second with the defaults, the pad's CRT switch, quit and exit). The Main build of this
+stamp was run on the desktop from a fresh install made by the installer from the disc's ISO (no issues). Not
+tested on a PC: `MaxFps=120` on the handheld, an install from the disc in a drive.
+
+| Package (in `Builds\Release 0.3.0 (20261206.1100)\`) | SHA-256 |
+|---|---|
+| `NBALive2001-0.3.0-Main.zip` | `66de8f1810725ba39fd7fd593f599caf3e0e7821305a622edcae943c3e5517df` |
+| `NBALive2001-0.3.0-Debug.zip` | `1375ae1749cd1e2d47549802520095572cbbec99ab1892b55c2b283c4a84c6d6` |
+| `NBALive2001Setup-0.3.0.zip` | `b468b50bdac37de6a939967a35ffb739f637beb8dd63b016aa9b3018968fd84a` |
+
+The installer (build `Setup 0.3.0 (20261207.1000)`) carries the Main zip's seven files and writes them into
+the game folder after the disc: a fresh install needs no zip. Tested on a PC: an install from the real
+disc's ISO onto a network drive, and the game started and played from it.
+
+### New and changed files
+
+| File | What changed |
+|---|---|
+| `ddraw.dll` | Everything under "Display" and "Graphics options" below |
+| `nba2001core.dll` | Widescreen, distance detail, the step lock, the frame record; the pad's CRT switch |
+| `CRT-SHADERS-LICENSE.txt` | New. The MIT licence of the CRT filter's shaders. Copy it into the game folder with the other files |
+| `nba2001fix.ini.default` | New settings in `[core]` and `[ddraw]` |
+| `NBALive2001.exe`, `SDL3.dll`, `SDL3-LICENSE.txt` | No change in what they do |
+| `NBALive2001Setup.exe` | Carries our release files and writes them after the disc (each checked by SHA-256; `nba2001fix.ini` is never written). Its Browse buttons open Windows' Explorer-style boxes (every drive Explorer shows, mapped network drives included; a path can be typed). The disc can also be an image file: an `.iso`, or a `.cue` with its `.bin` (also raw `.img`/`.bin`), read directly with no mounting |
+
+### Motion (Release 4)
+
+- `[core] StepLock=1` (default): in play every frame moves the game on by exactly one step, for even
+  motion. The original takes none, one or two steps a frame as its clock's ticks fall. `0` = as 0.2.0.
+- `[core] CardFix=1` (default): above 60 frames a second the animated card between plays keeps its speed.
+  Original-game fault: its animation drops parts of a sixtieth of a second, so at 120 it ran at about half
+  speed and stuttered. `0` = original.
+- `[core] TimerFix=1` (off): the game's 1/120 s clock driven from the performance counter.
+- Debug build: `FrameLog=1` writes a record of every frame to `logs\<session>\frames.csv`
+  (`src/tools/framelog.py` reads it); with it Ctrl+F9 goes round the pacing modes and Ctrl+F10 switches
+  `MaxFps` between 60 and 120.
+
+### Display (Release 5)
+
+- **Widescreen matches**, on by default (`[core] Widescreen=1`): on a screen wider than 4:3 the match view is
+  widened at the sides (same height, nothing stretched). The menus and the front end stay 4:3 in the middle. The Instant Replay screen's controls sit at the left edge and its clocks
+  at the right. `0` = 4:3 with black bars, as 0.2.0.
+- **Where the overlays sit in a wide match** (`[core] WideOverlays=screen|4:3`, `screen` by default): the
+  score, clocks and stat boxes are laid out for the whole picture, so what sits at an edge sits at the
+  screen's edge; `4:3` keeps them in their original places in the middle. The "Live from" screen keeps its banner in the middle either way.
+- **Distance detail**, full by default (`[core] DistanceDetail=full|auto|original`): every player, bench
+  player and referee keeps full detail at any distance.
+- **The camera-cut card at full resolution** (`[ddraw] FullResHeld=1`, default): the picture the game freezes
+  at a camera cut is kept at the drawn resolution, not the game's 256x256. Pause and replay hold no frame in
+  this game, so nothing changes there.
+- **The 3D follows the game's resolution menu**: a size chosen there is the size the 3D is drawn at, scaled to
+  the screen. 640x480, the setting of every existing install, means "the screen's size", as 0.2.0.
+- **The game's Gamma slider works** (Detail Settings): its ramp is applied to the whole picture, menus and
+  movies included. Original-game setting that did nothing with our 0.1.0 and 0.2.0.
+- **Mip levels** (`[ddraw] MipMaps=1`, default): the game's smaller texture copies are used for far surfaces,
+  as the game asks. Fix: 0.1.0 and 0.2.0 left them out, so far textures shimmered. `0` = as 0.2.0.
+- **2D scaling** (`[ddraw] Scaling=standard|sharp|integer`, standard by default): how the menus and other 2D
+  art are enlarged. Movies stay smooth in every mode.
+- **CRT filter** (`[ddraw] CRT=off|auto|sharp|soft`, off by default): the picture as the game's own 480 lines
+  on a simulated CRT. A pad's right stick button switches off and auto while the game runs (not kept for the
+  next start).
+
+### Graphics options
+
+- `Anisotropy=16` and `Trilinear=1`, both on by default: texture filtering (`Anisotropy=0|2|4|8|16`).
+- `Msaa=4`, on by default: smoother edges (`0|2|4|8`); the game's own reads of the picture get the finished
+  one. Holds 60 on the handheld tested; on a slower PC set `Msaa=0`.
+- The rest are off until set:
+- `RenderScale=50..400`: the 3D drawn larger or smaller than its size and scaled.
+- `DepthBits=32`: a finer depth buffer; the shadows stay whole.
+- `Fxaa=1`, `Sharpen=1..100`, `Deband=1`: on the 3D of a match, before the score and menus are drawn.
+
+### Fixed in release candidate 2 (found in the first PC run of candidate 1)
+
+- Widescreen: the cameras did not follow the play far enough to the right.
+- Widescreen: a shot clock digit or a line of text could be drawn beside its box.
+- Widescreen: the EA Sports logo of the "Live from" screen is at the picture's own corner.
+- Screenshots (Page Down) no longer hold the game up for over a second at 3840x2160.
+
+### Fixed in the later candidates (found in the PC runs)
+
+- With `Scaling=sharp` or `integer`, the edges of 2D art that 3D had touched (the heads on the starting
+  line-ups) kept dots of the 3D's colours.
+- `Widescreen=0` still gave a wide match when a wide size had been chosen in the game's resolution menu: the
+  game's setting is now always kept 4:3, and widescreen widens it or not.
+- In a window (`FullScreen=0`) a match showed its top left corner enlarged.
+- A match ran at about 50 frames a second on the handheld, with a jerk when it caught up: the wrapper threw
+  away its whole vertex buffers for every draw. It now fills them one draw after another.
+
+### Known limits of 0.3.0
+
+- `Fxaa`, `Sharpen` and `Deband` do not act on the Instant Replay screen.
+- In a window (`FullScreen=0`) the window has the size set in the game's resolution menu (a match is wide
+  with `Widescreen=1`, in the screen's shape), starts in the middle of the screen and is moved by its title
+  bar. It cannot be resized, and has no close button (leave through the game's menu).
+- Debug keys in the Debug build: Ctrl+F7 CRT off and auto, Ctrl+F8 the three passes off and on, Ctrl+F9 and
+  Ctrl+F10 as above.
+
 ## Release 3: sound, game pads and rumble on SDL3 (version 0.2.0, build 20261205.1700)
 
 Status: finalised on 5 Dec 2026. Tested on one PC (a Windows 11 handheld) with the Debug build and an
