@@ -5,7 +5,7 @@
 # Usage: src/tools/publish.sh <commit> <empty output folder>
 set -e
 REV=${1:?commit}; OUT=${2:?output folder}
-ALLOW="LICENSE README.md CONTRIBUTING.md .gitignore docs/release-notes.md src"
+ALLOW="LICENSE README.md CONTRIBUTING.md .gitignore docs/release-notes.md docs/screenshots src"
 [ -z "$(ls -A "$OUT" 2>/dev/null)" ] || { echo "publish: $OUT is not empty"; exit 1; }
 mkdir -p "$OUT"
 git archive "$REV" $ALLOW | tar -x -C "$OUT"
@@ -16,6 +16,6 @@ if find "$OUT" -type f | grep -v '/src/third_party/SDL3\.dll$' | grep -iE '\.(ex
 # 2. personal details: names, machine names, drive and network paths
 if grep -rInE -i --exclude=publish.sh 'jayyanz|jay-pc|\bally\b|spoonnas|[A-Z]:\\_Development|\bjason\b|\brog\b' "$OUT"; then echo "publish: personal details above"; bad=1; fi
 # 3. private documents must not be in the snapshot (references to them from the source are allowed)
-if [ -n "$(ls "$OUT/docs" | grep -v '^release-notes.md$')" ]; then echo "publish: private documents in the snapshot"; bad=1; fi
+if [ -n "$(ls "$OUT/docs" | grep -vE '^(release-notes.md|screenshots)$')" ]; then echo "publish: private documents in the snapshot"; bad=1; fi
 [ $bad = 0 ] || exit 1
 echo "publish: $(find "$OUT" -type f | wc -l) files from $(git rev-parse --short "$REV"), checks passed"

@@ -27,7 +27,8 @@ The test is whether a file contains EA's own material.
 - `Personal Art/`, `mj.dat`, and anything made from personal or EA art.
 - Game-format and derived files: `*.BMP`, `*.FSH`, `*.VIV`, `*.DBF`, `*.CDX`, `*.DCT`, `*.ASF`, `*.BNK`, `*.MAD`,
   `*.CSV`, `*.LAY`, speech banks (`*.HDR`, game `*.DAT`), decoded or spliced speech (`*.wav`), and screenshots and
-  frame captures.
+  frame captures. The one exception: the README's screenshots in `docs/screenshots/`, chosen by the project owner
+  (6 Dec 2026).
 - Runtime output: `logs/`, `crash/` (`*.dmp`), `nbatemp/`, `nba2001data/`, `screenshots/`.
 - Built output: `dist/`, `build/`, release zips and built DLLs. Releases are published separately.
 - Output generated from the user's exe: `src/tools/out/`.

@@ -5,6 +5,14 @@ is protected with SafeDisc 2, which Windows 10 and 11 cannot run. This project k
 current PCs without changing any of its files: an installer copies the game from your own disc, and a
 launcher and a set of DLLs sit next to the game and fix it in memory as it runs.
 
+![A match in widescreen at 1920x1080](docs/screenshots/screenshot-1.jpg)
+
+| | |
+|---|---|
+| ![Close-up at 1920x1080](docs/screenshots/screenshot-2.jpg) | ![Close-up at 1920x1080](docs/screenshots/screenshot-3.jpg) |
+
+*Screenshots from a development build of version 0.3.0 (widescreen, texture detail Maximum, 1920x1080).*
+
 Work in progress. Version 0.1.0 is a beta (preview); version 0.2.0 (Release 3) adds sound, game pads and rumble. So far:
 
 **The installer** (`NBALive2001Setup.exe`).
