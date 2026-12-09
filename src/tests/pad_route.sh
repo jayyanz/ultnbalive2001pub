@@ -16,8 +16,8 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 PADFILE="$O/pad.txt"
 pad() { echo "$1 ${2:-0} ${3:-0}" > "$PADFILE"; }
 press() { pad "$1"; sleep 0.4; pad 0; }
-INI="$GAME/nba2001fix.ini"; [ -f "$INI" ] && cp "$INI" "$O/ini.before"
-printf '[launcher]\r\nQuiet=1\r\n[sound]\r\nDriver=dummy\r\n[pads]\r\nTestPad=%s\r\n' "$(winepath -w "$PADFILE" 2>/dev/null)" > "$INI"
+INI="$GAME/ultnbalive2001.ini"; [ -f "$INI" ] && cp "$INI" "$O/ini.before"
+printf '[loader]\r\nQuiet=1\r\n[sound]\r\nDriver=dummy\r\n[pads]\r\nTestPad=%s\r\n' "$(winepath -w "$PADFILE" 2>/dev/null)" > "$INI"
 pad 0
 rm -rf "$GAME/logs"; mkdir -p "$GAME/logs"
 . "$HERE/harness.sh"
@@ -27,8 +27,8 @@ SZ=1280x720; echo "$SZ" > /tmp/harness_size; geom
 pgrep Xvfb >/dev/null || (Xvfb "$DISPLAY" -screen 0 1920x1080x24 >/dev/null 2>&1 &); sleep 1
 wineserver -k 2>/dev/null; sleep 3
 rm -f "$GAME/thrashlog.dll" "$GAME/ddrawlog.dll"; cp "$DIST/Debug"/* "$GAME/"
-(cd "$GAME" && WINEDLLOVERRIDES="ddraw=n,b" WINEDEBUG="err+all,fixme-all" \
-    nohup wine explorer "/desktop=nba$DW,$SZ" "$(winepath -w "$GAME")\\NBALive2001.exe" > "$GAME/wine.log" 2>&1 &)
+(cd "$GAME" && WINEDLLOVERRIDES="dinput,ddraw=n,b" WINEDEBUG="err+all,fixme-all" \
+    nohup wine explorer "/desktop=nba$DW,$SZ" "$(winepath -w "$GAME")\\nbawin.exe" > "$GAME/wine.log" 2>&1 &)
 sleep 10; for n in 1 2 3 4 5 6 7 8; do press 40; sleep 3; done; sleep 8
                                               shot "$O/1-menu.png"
 c 152 201; sleep 6; c 625 456; sleep 7; c 625 456; sleep 8
@@ -59,7 +59,7 @@ FAIL=0
 has() { if grep -q "$2" "$O/$3" 2>/dev/null; then echo "PASS  $1"; else echo "FAIL  $1"; FAIL=1; fi; }
 hasnot() { if grep -q "$2" "$O/$3" 2>/dev/null; then echo "FAIL  $1"; FAIL=1; else echo "PASS  $1"; fi; }
 [ $RUNNING = 0 ] && echo "PASS  the game has ended" || { echo "FAIL  the game is still running"; FAIL=1; }
-has "exit code 0" "exit code 0x00000000" launcher.log
+has "exit code 0" "exit code 0x00000000" core.log
 has "sound on SDL's dummy driver" 'sound: SDL3 driver "dummy"' core.log
 hasnot "SDL never ran out of sound" "ran dry [1-9]" core.log
 has "the test pad is pad 1" '"Test Pad" is pad 1' core.log

@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Appends our release files to NBALive2001Setup.exe, which writes them into the game folder after the disc
+"""Appends our release files to the installer, which writes them into the game folder after the disc
 (installer.cpp, "The fix files the installer carries"). Our own files only: never an EA file.
 
-Usage: pack_payload.py <NBALive2001Setup.exe> <file> [<file> ...]
+Usage: pack_payload.py <the installer> <file> [<file> ...]
 
 Layout, after the exe's last byte: for each file a 64-byte name (NUL padded), its size (4 bytes, little
 endian), its SHA-256 as 64 hex digits, then its bytes; then a 32-byte footer: "NBA2001FIXFILES1", the count,
@@ -10,7 +10,7 @@ the size of everything before the footer, and 8 zero bytes. Windows ignores data
 """
 import hashlib, os, struct, sys
 
-ALLOWED = {"NBALive2001.exe", "nba2001core.dll", "ddraw.dll", "nba2001fix.ini.default",
+ALLOWED = {"dinput.dll", "ultnbalive2001_core.dll", "ddraw.dll", "ultnbalive2001.ini.default",
            "SDL3.dll", "SDL3-LICENSE.txt", "CRT-SHADERS-LICENSE.txt"}
 
 exe, files = sys.argv[1], sys.argv[2:]

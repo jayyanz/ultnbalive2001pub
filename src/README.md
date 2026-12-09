@@ -29,7 +29,7 @@ virtual, no STL. `extern "C"` only at exports and at names called from outside (
 assembly, the C runtime). Two things to know:
 - A DLL's global objects have no constructors: they are all zero until `DllMain` calls their `init()` or
   `start()`, so nothing depends on the C runtime having run constructors first.
-- `nba2001core.dll` has no `.def` file, so the linker exports every global name in it (the 19 names its
+- The core (`ultnbalive2001_core.dll`) has no `.def` file, so the linker exports every global name in it (the 19 names its
   assembly uses). A class with a function that is not folded into its callers adds its C++ names to the
   export table: the core's own classes and `nba2001::Sha256` are in unnamed namespaces for that reason.
 - Check a new import before using a new Windows function: the tables are compared with 0.1.0, not only
@@ -45,7 +45,7 @@ Shared pieces: `common/nba2001_build.h` (version and build name), `common/versio
 `nba2001::Sha256`), `common/nba2001_exe.h` (the known nbawin.exe files by size and hash: `nba2001::exe`).
 `tools/tables.sh` prints or compares the import and export tables of built files.
 
-## Installer (installer/installer.cpp, NBALive2001Setup.exe)
+## Installer (installer/installer.cpp, ultnbalive2001-<version>-setup.exe)
 
 A full portable install from the user's disc, as set out in `nba2001-install-and-registry.md` section 4.
 
@@ -99,19 +99,22 @@ Never part of a release.
   IDirect3D3 and 7, IDirect3DDevice7, IDirect3DVertexBuffer7, clipper, palette; 248 methods). Logs set-up calls
   in full, the first 40 calls of every other method, the first use of each render state, texture stage state and
   draw call shape, a line per second, and a summary file rewritten every ten seconds.
-- `thrash_log/` (thrashlog.dll): THRASH call logger from ultnbalive99, for dx7z.dll's 45 exports
+- `thrash_log/` (ultnbalive2001_thrashlog.dll): THRASH call logger from ultnbalive99, for dx7z.dll's 45 exports
   (`tools/gen_thrash_thunks.py` from `thrash_log/thrash_exports.txt`).
 
 ## Release 2 files (build.sh main, build.sh debug)
 
-- `launcher/launcher.cpp` (NBALive2001.exe): from 99's launcher. Exe check by size and SHA-256
-  (`common/nba2001_exe.h`), starts nbawin.exe suspended, loads the core by APC, waits and logs the exit code.
-  `[launcher] Quiet=1` logs refusals instead of showing them (test harness). It also checks that
-  `nba2001core.dll`, `ddraw.dll` and (when present) `thrashlog.dll` carry its own version line; every file we
-  build has a version resource (`build.sh`, `res`). Exit codes: 2 exe refused, 3 file versions do not match.
-- `ddrawlog.dll` (Debug): `src/ddraw_log` built a second time. `[ddraw] CallLog=1` makes our `ddraw.dll` pass
+- `loader/loader.cpp` (dinput.dll, 0.4.0; the launcher before it): nbawin.exe imports DINPUT.dll, so Windows loads
+  this from the game folder with the exe. `DllMain` puts a jump at the exe's entry point; the stub runs once every import
+  is loaded, waits for an old game after a restart, makes or adds to `ultnbalive2001.ini` (`loader/settings.inc`,
+  tested by `tests/settings_test.cpp`), checks the exe by size and SHA-256 (`common/nba2001_exe.h`) and the version line
+  of our other files, loads the core, puts the entry point back and goes on. Its exports pass to Windows' own
+  dinput.dll, loaded by full path at the first call. `[loader] Quiet=1` logs messages instead of showing them (test
+  harness); Debug `TestExe=2|3|4` treats the exe as the disc's, the cracked or an unknown one. Exit codes: 1 our
+  files are not complete, 2 exe refused, 3 file versions do not match.
+- `ultnbalive2001_ddrawlog.dll` (Debug): `src/ddraw_log` built a second time. `[ddraw] CallLog=1` makes our `ddraw.dll` pass
   its entry points through it; it calls back into the wrapper through the `NBA2001_` exports (`ddraw/ddraw.def`).
-- `core/nba2001core.cpp` (nba2001core.dll): virtual registry for the exe and 3DSetup.dll (the game's CD check
+- `core/nba2001core.cpp` (ultnbalive2001_core.dll): virtual registry for the exe and 3DSetup.dll (the game's CD check
   passes on it), `ThrashLog`, `LogFileOpens`, logs per start (`logs\<session>\`, helpers in
   `common/nba2001_build.h`).
 - `core/sdl3.inc`: SDL3 loaded at run time with our own declarations (sound, game pads, the test pad).
@@ -124,4 +127,8 @@ Never part of a release.
   the interfaces, surfaces and device. `ddraw/d3d11_render.inc`: the Direct3D 11 renderer (render target,
   triangles, textures, the 2D layer for locked pixels, read-back, shaders compiled at start). `tools/gen_ddraw_stubs.py` makes `ddraw/ddraw_stubs.inc` from
   `ddraw_log/ddraw_ifaces.txt`: a stub per method that logs its first call until the method is written.
-- `common/nba2001fix.ini.default`: the settings file as shipped.
+- `kit/` (do not edit here): the shared ult kit from the ulttemplate project, updated by `tools/ult/kit_update.sh`; built into the
+  core and the wrapper (`build.sh`). `common/nba2001_kit.h` joins it to our code: settings through `kit::get`/`set`, the safe
+  start's values (`kSafe`), log lines without names or paths.
+- `common/ultnbalive2001.ini.default`: the settings file as shipped. `common/nba2001_file.h`: a settings file written
+  whole beside the old one, which then takes its place.

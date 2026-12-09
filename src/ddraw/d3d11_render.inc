@@ -30,6 +30,7 @@ struct Picture {
     DWORD rw, rh;                  /* render target = the picture */
     DWORD sw, sh;                  /* window and swap chain */
     int px, py, full;              /* where the picture sits in the window */
+    UINT dpi;                      /* a window: the display scaling it was sized for */
 };
 static Picture g_pic;
 
@@ -120,17 +121,19 @@ static const char g_hlsl[] =
  * Changes for this port: GLSL to HLSL (shader model 4), parameters fixed per preset and passed in the
  * constant buffer (ops = beam profile, ops2 = p0, tfactor = layout, output start x, y, source width), only
  * the phosphor layouts 0 to 2 kept, negative values clamped before pow().
- * Input is the picture reduced to the game's own 480 lines (ps_crt_down): 640 wide, or as wide as a wide match.
+ * Input is the picture reduced to the CRT's lines (ps_crt_down; CRTResolution): 4:3, or as wide as a wide match.
+ * misc.x (ours): how far down a line to read, so that at two screen lines a CRT line one is bright and one dark.
+ * misc.w = 1 (ours): fewer than two screen lines a CRT line, too few to show the dark gaps; only the mask is drawn.
  */
 "Texture2D ramp : register(t1); SamplerState rs : register(s1);\n"
 "float3 ramped(float3 c) { float2 k = float2(255.0 / 256.0, 0.5 / 256.0);\n"
 "  return float3(ramp.Sample(rs, float2(c.r * k.x + k.y, 0.5)).r, ramp.Sample(rs, float2(c.g * k.x + k.y, 0.5)).g, ramp.Sample(rs, float2(c.b * k.x + k.y, 0.5)).b); }\n"
-/* down to 480 lines (4 smooth taps a pixel); misc.x = 1: through the game's gamma ramp here */
+/* down to the CRT's lines (misc.y; misc.z x misc.z smooth taps a pixel); misc.x = 1: through the game's gamma ramp here */
 "float4 ps_crt_down(QO i) : SV_Target {\n"
-"  float2 d = float2(0.25 / tfactor.w, 0.25 / 480.0);\n"
-"  float3 c = tx.SampleLevel(sm, i.t + float2(-d.x, -d.y), 0).rgb + tx.SampleLevel(sm, i.t + float2(d.x, -d.y), 0).rgb\n"
-"           + tx.SampleLevel(sm, i.t + float2(-d.x, d.y), 0).rgb + tx.SampleLevel(sm, i.t + float2(d.x, d.y), 0).rgb;\n"
-"  c = saturate(c * 0.25); if (misc.x > 0.5) c = ramped(c);\n"
+"  float2 px = float2(1.0 / tfactor.w, 1.0 / misc.y); float n = misc.z; float3 c = 0;\n"
+"  for (int y = 0; y < 4; y++) for (int x = 0; x < 4; x++) if (x < (int)n && y < (int)n)\n"
+"    c += tx.SampleLevel(sm, i.t + px * ((float2(x, y) + 0.5) / n - 0.5), 0).rgb;\n"
+"  c = saturate(c / (n * n)); if (misc.x > 0.5) c = ramped(c);\n"
 "  return float4(c, 1); }\n"
 "float gmod(float x, float y) { return x - y * floor(x / y); }\n"
 "float3 mask_weights(float2 coord, float mask_intensity, int layout) {\n"
@@ -141,7 +144,7 @@ static const char g_hlsl[] =
 "  if (layout == 2) return lerp(aperture, lerp(green, magenta, floor(gmod(coord.x, 2.0))), floor(gmod(coord.y, 2.0)));\n"
 "  return float3(1, 1, 1);\n"
 "}\n"
-"#define TS float2(tfactor.w, 480.0)\n"
+"#define TS float2(tfactor.w, misc.y)\n"
 "float4 gin(float4 c, float g) { return pow(max(c, 0.0), g); }\n"
 "float4 ps_crt_hyllian(QO i) : SV_Target {\n"
 "  float4 profile = ops;\n"
@@ -151,7 +154,7 @@ static const char g_hlsl[] =
 "  float4 r2 = float4(-(12.0 - 9.0*bf - 6.0*cf)/6.0, (18.0 - 15.0*bf - 12.0*cf)/6.0, (3.0*bf + 6.0*cf)/6.0, bf/6.0);\n"
 "  float4 r3 = float4((bf + 6.0*cf)/6.0, -cf, 0.0, 0.0);\n"
 "  float2 dx = float2(1.0 / TS.x, 0.0), dy = float2(0.0, 1.0 / TS.y);\n"
-"  float2 pc = i.t * TS + float2(-0.5, -0.5);\n"
+"  float2 pc = i.t * TS + float2(-0.5, misc.x - 0.5);\n"
 "  float2 tc = (floor(pc) + float2(0.5, 0.5)) / TS;\n"
 "  float2 fp = frac(pc);\n"
 "  float g = ops2.z;\n"
@@ -175,7 +178,7 @@ static const char g_hlsl[] =
 "  float4 d0 = 4.0 * profile.x * pos0 / (lum0 + 0.0000001);\n"
 "  float4 d1 = 4.0 * profile.x * pos1 / (lum1 + 0.0000001);\n"
 "  d0 = exp(-d0 * d0); d1 = exp(-d1 * d1);\n"
-"  float4 c = profile.w * (color0 * d0 + color1 * d1);\n"
+"  float4 c = misc.w > 0.5 ? 1.35 * lerp(color0, color1, pos0) : profile.w * (color0 * d0 + color1 * d1);\n"
 "  c.rgb *= mask_weights(i.p.xy - tfactor.yz, ops2.y, (int)tfactor.x);\n"
 "  c = saturate(pow(max(c, 0.0), 1.0 / ops2.w));\n"
 "  return float4(c.rgb, 1.0);\n"
@@ -299,6 +302,27 @@ static LRESULT CALLBACK w_proc(HWND w, UINT msg, WPARAM wp, LPARAM lp)
         if (!def) { HMODULE u = LoadLibraryA("user32.dll"); def = u ? (def_t)(void *)GetProcAddress(u, "DefWindowProcA") : NULL; }
         if (def) return def(w, msg, wp, lp);
     }
+    /* Alt+Enter (standard 2): full screen and a window, kept in ultnbalive2001.ini; the picture is made again at once.
+       Either Alt: the right one is AltGr on some keyboard layouts, which Windows sends as Ctrl+Alt, so Enter comes as
+       WM_KEYDOWN, not WM_SYSKEYDOWN (only the left Alt worked on a test PC, 9 Dec 2026). */
+    int alt_enter = ((msg == WM_SYSKEYDOWN || msg == WM_SYSCHAR) && (lp & (1 << 29))) ||
+                    ((msg == WM_KEYDOWN || msg == WM_CHAR) && (GetKeyState(VK_RMENU) & 0x8000));
+    if (alt_enter && (wp == VK_RETURN || wp == '\r')) {
+        if ((msg == WM_SYSKEYDOWN || msg == WM_KEYDOWN) && !(lp & (1 << 30)) && g_core && g_core->size >= sizeof(CoreLink)) {
+            IniSection ini;
+            const char *to = g_pic.full ? "0" : "1";
+            ini.init(g_dir, "ddraw");
+            bool kept = ini.set("FullScreen", to);
+            g_log.line("Alt+Enter: %s%s", g_pic.full ? "a window" : "full screen", kept ? "" : " (could NOT be saved)");
+            InterlockedIncrement(&g_core->settings_count);         /* read again at the next frame (crt_check) */
+        }
+        return 0;
+    }
+    /* Closing (Release 6): the game swallows Alt+F4 and does nothing on WM_CLOSE. The core takes it from here. */
+    if (g_core && g_core->size >= sizeof(CoreLink) && g_core->closed) {
+        if (msg == WM_SYSKEYDOWN && wp == VK_F4) { PostMessageA(w, WM_CLOSE, 0, 0); return 0; }
+        if (msg == WM_CLOSE) { g_core->closed(); return 0; }
+    }
     if (msg == WM_EXITSIZEMOVE && !g_pic.full) {       /* where the player put it: its middle is kept from here on */
         static LONG said;
         POINT o = { 0, 0 };
@@ -349,8 +373,13 @@ public:
     ID3D11Texture2D *crt_tex_;
     ID3D11RenderTargetView *crt_v_;
     ID3D11ShaderResourceView *crt_srv_;
-    DWORD crt_w_;
-    int crt_ = -1, crt_vga_, crt_said_;        /* [ddraw] CRT: 0 off, 1 auto, 2 sharp, 3 soft; auto at two lines a game line */
+    DWORD crt_w_, crt_h_ = 480;                /* the CRT's picture */
+    float crt_shift_ = 0.0f;                   /* how far down a CRT line the picture is read, in lines (960p) */
+    int crt_res_ = 480, crt_match_ = -1;       /* [ddraw] CRTResolution, the level's lines; the match or the menus, when the picture was laid out */
+    DWORD crt_room_ = 0;                       /* the height the CRT's picture was fitted to, and how */
+    CrtFit fit_ = {};
+    LONG settings_seen_ = 0;                   /* CoreLink::settings_count when the settings were last read */
+    int crt_ = -1, crt_vga_, crt_said_;        /* [ddraw] CRT: 0 off, 1 standard, 2 sharp, 3 soft; standard at two lines a game line */
     ID3D11PixelShader *ps_gamma_, *ps_edge_, *ps_sharp_, *ps_layer_sharp_, *ps_down_;
     DWORD *edge_idx_, edge_n_, edge_cap_; LONG edge_total_; int edges_ = -1;      /* see readback */
     ID3D11Texture2D *post_[2];                 /* two pictures of the target's size for the passes on the 3D */
@@ -446,7 +475,20 @@ public:
         g_pic.gw = w; g_pic.gh = h;
         g_pic.full = (int)g_settings.get_int("FullScreen", 1);
         if (g_pic.full) { g_pic.sw = (DWORD)GetSystemMetrics(SM_CXSCREEN); g_pic.sh = (DWORD)GetSystemMetrics(SM_CYSCREEN); }
-        else { g_pic.sw = w; g_pic.sh = h; }
+        else {
+            /* a window: the game's size times the display scaling (standard 3: the game is DPI aware, so at 150% Windows
+               no longer enlarges and blurs it; we enlarge it, sharply) */
+            typedef UINT (WINAPI *dpi_t)(HWND);
+            static dpi_t dpi_for;
+            static int looked;
+            UINT dpi = 96;
+            if (!looked) { HMODULE u = GetModuleHandleA("user32.dll"); dpi_for = u ? (dpi_t)(void *)GetProcAddress(u, "GetDpiForWindow") : NULL; looked = 1; }
+            if (dpi_for && g_disp.wnd) dpi = dpi_for(g_disp.wnd);
+            if (dpi < 96 || dpi > 960) dpi = 96;
+            g_pic.sw = (w * dpi / 96) & ~1u; g_pic.sh = (h * dpi / 96) & ~1u;
+            if (dpi != 96 && g_pic.dpi != dpi) g_log.line("window: display scaling %u%%, the window %lux%lu", dpi * 100 / 96, g_pic.sw, g_pic.sh);
+            g_pic.dpi = dpi;
+        }
         if (w * 3 > h * 4) {            /* a wide game display (widescreen match): the largest picture of its shape */
             g_pic.rw = g_pic.sw; g_pic.rh = (DWORD)((ULONGLONG)g_pic.sw * h / w);
             if (g_pic.rh > g_pic.sh) { g_pic.rh = g_pic.sh; g_pic.rw = (DWORD)((ULONGLONG)g_pic.sh * w / h); }
@@ -473,15 +515,29 @@ public:
             char t[16];
             t[0] = 0;
             if (g_core && g_core->size >= sizeof(CoreLink) && g_core->ddraw_text) g_core->ddraw_text("CRT", "off", t, sizeof t);
-            crt_ = (t[0] | 0x20) == 'a' ? 1 : (t[0] | 0x20) == 's' ? ((t[1] | 0x20) == 'h' ? 2 : 3) : 0;
-            g_log.line("CRT filter: %s", crt_ == 1 ? "auto" : crt_ == 2 ? "sharp" : crt_ == 3 ? "soft" : "off");
+            crt_ = (t[0] | 0x20) == 'a' ? 1 : (t[0] | 0x20) != 's' ? 0 : (t[1] | 0x20) == 't' ? 1 : (t[1] | 0x20) == 'h' ? 2 : 3;      /* auto: standard's name until 0.3.0 */
+            t[0] = 0;
+            if (g_core && g_core->size >= sizeof(CoreLink) && g_core->ddraw_text) g_core->ddraw_text("CRTResolution", "480p", t, sizeof t);
+            /* ld, sd, hd, fullhd; 240p, 480p and 960p are the names of this version's first builds */
+            { char k = t[0] | 0x20; crt_res_ = k == 'l' || k == '2' ? 240 : k == 'h' || k == '7' ? 720 : k == 'f' || k == '9' || k == '1' ? 1080 : 480; }
+            g_log.line("CRT filter: %s, level %d", crt_ == 1 ? "standard" : crt_ == 2 ? "sharp" : crt_ == 3 ? "soft" : "off", crt_res_);
         }
-        /* CRT=auto picks as DOSBox does by height: from three screen lines a game line up, crt-hyllian over the
-           whole picture; from two, the VGA look at exactly two lines a game line (a picture of 960 lines in the
-           middle); below that, crt-hyllian */
-        crt_w_ = w * 3 > h * 4 ? (DWORD)(((ULONGLONG)480 * g_pic.rw / g_pic.rh + 1) & ~1u) : 640;
-        crt_vga_ = crt_ == 1 && g_pic.rh < 1440 && g_pic.rh >= 960 && 2 * crt_w_ <= g_pic.sw;
-        if (crt_vga_) { g_pic.rh = 960; g_pic.rw = 2 * crt_w_; }
+        /* the CRT's lines, fitted to the screen (crt_fit.h) */
+        crt_match_ = g_core && g_core->size >= sizeof(CoreLink) ? (int)g_core->match_view : 0;
+        crt_room_ = g_pic.rh;
+        fit_ = crt_fit((unsigned)crt_res_, crt_room_, scaling_ == 2, !crt_match_);
+        crt_h_ = fit_.lines;
+        crt_w_ = w * 3 > h * 4 ? (DWORD)(((ULONGLONG)crt_h_ * g_pic.rw / g_pic.rh + 1) & ~1u) : crt_h_ * 4 / 3;
+        if (crt_ && fit_.height < g_pic.rh) {
+            if (fit_.height + fit_.rows < g_pic.rh) {           /* a smaller picture: its width follows */
+                g_pic.rw = fit_.rows * crt_w_;
+                if (g_pic.rw > g_pic.sw) g_pic.rw = g_pic.sw;
+            }
+            g_pic.rh = fit_.height;
+        }
+        crt_shift_ = fit_.rows == 2 ? 0.25f : 0.0f;             /* two rows a line: one on the beam's middle, one in the gap, not two beside it */
+        /* sd with CRT=standard at two rows a line: DOSBox's VGA look, made for exactly that; otherwise crt-hyllian */
+        crt_vga_ = crt_ == 1 && crt_res_ <= 480 && crt_h_ >= 400 && fit_.rows == 2 && g_pic.rw == 2 * crt_w_;
         if (g_core && g_core->size >= sizeof(CoreLink)) g_core->crt_now = crt_;
         if (scaling_ == 2 && g_pic.rh >= 480 && !crt_) {
             DWORD n = g_pic.rh / 480, rw0 = g_pic.rw, rh0 = g_pic.rh;
@@ -586,7 +642,14 @@ public:
                 if (!swap_v_) { g_log.line("Direct3D 11: no picture to show after the change"); d3d_failed_ = 1; return 0; }
             }
         }
-        if (!targets(w, h)) { g_log.line("Direct3D 11: targets for %lux%lu failed", w, h); d3d_failed_ = 1; return 0; }
+        if (!targets(w, h)) {
+            if (scale_ > 100 || msaa_ > 1) {                     /* more than the card has memory for (the in-game menu offers it): without */
+                g_log.line("Direct3D 11: RenderScale=%d with Msaa=%d is too much for the graphics card, now 100 and 0", scale_, msaa_);
+                scale_ = 100; msaa_ = 1;
+                return resize(w, h);
+            }
+            g_log.line("Direct3D 11: targets for %lux%lu failed", w, h); d3d_failed_ = 1; return 0;
+        }
         ID3D11DeviceContext_ClearRenderTargetView(ctx_, rt_v_, black);
         ID3D11DeviceContext_ClearDepthStencilView(ctx_, ds_v_, D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL, 1.0f, 0);
         st_.blend_dirty = st_.depth_dirty = st_.samp_dirty = 1;
@@ -633,6 +696,15 @@ public:
         sd.Windowed = TRUE;
         hr = create(NULL, D3D_DRIVER_TYPE_HARDWARE, NULL, 0, NULL, 0, D3D11_SDK_VERSION, &sd, &swap_, &dev_, &fl, &ctx_);
         if (FAILED(hr)) { g_log.line("Direct3D 11: device and swap chain failed, 0x%08lx", (unsigned long)hr); dev_ = NULL; return 0; }
+        {   /* Alt+Enter is ours (w_proc). Left to DXGI, it also made the swap chain exclusive full screen on Windows,
+               the window's picture stretched over the whole screen (a test PC, 9 Dec 2026; Wine's DXGI does not do it). */
+            IDXGIFactory *f = NULL;
+            if (SUCCEEDED(IDXGISwapChain_GetParent(swap_, IID_IDXGIFactory, (void **)&f)) && f) {
+                hr = IDXGIFactory_MakeWindowAssociation(f, g_disp.wnd, DXGI_MWA_NO_ALT_ENTER | DXGI_MWA_NO_WINDOW_CHANGES);
+                if (FAILED(hr)) g_log.line("Direct3D 11: DXGI's own Alt+Enter could not be turned off, 0x%08lx", (unsigned long)hr);
+                IDXGIFactory_Release(f);
+            }
+        }
         if (FAILED(IDXGISwapChain_GetBuffer(swap_, 0, IID_ID3D11Texture2D, (void **)bb.out()))) return 0;
         ok &= SUCCEEDED(ID3D11Device_CreateRenderTargetView(dev_, (ID3D11Resource *)bb.get(), NULL, &swap_v_));
         ok &= targets(w, h);
@@ -754,7 +826,7 @@ public:
 
     /*
      * The screenshot key and the frame rate display, as in the 98 and 99 fixes. Page Down saves the picture
-     * as it is shown (without the black bars) to screenshots\ in the game folder, 24-bit BMP. Ctrl+F11 turns
+     * as it is shown (without the black bars) to screenshots\ in the game folder, as a PNG (the kit). Ctrl+F11 turns
      * a frames-per-second number on and off at the top left. Keys count only while the game's window is in
      * front. [ddraw] ScreenshotKey=1/0, FpsKey=1/0, ShowFps=0/1 (on from the start), MaxFps=60 (0 = no limit; see r_pace).
      */
@@ -769,41 +841,18 @@ public:
         ComRef<ID3D11Texture2D> bb;                /* the swap chain's buffer, released at the end of the scope */
         D3D11_MAPPED_SUBRESOURCE m;
         D3D11_BOX box = { (UINT)g_pic.px, (UINT)g_pic.py, 0, (UINT)g_pic.px + g_pic.rw, (UINT)g_pic.py + g_pic.rh, 1 };
-        BITMAPFILEHEADER fh;
-        BITMAPINFOHEADER ih;
-        SYSTEMTIME t;
-        char path[MAX_PATH];
-        DWORD row = (g_pic.rw * 3 + 3) & ~3u, x, wr;
-        BYTE *line;
-        HANDLE f;
-        int y;
+        if (shot_tex_) {
+            D3D11_TEXTURE2D_DESC d;
+            ID3D11Texture2D_GetDesc(shot_tex_, &d);
+            if (d.Width != g_pic.rw || d.Height != g_pic.rh) { ID3D11Texture2D_Release(shot_tex_); shot_tex_ = NULL; }
+        }
         if (!shot_tex_ && !tex(g_pic.rw, g_pic.rh, DXGI_FORMAT_B8G8R8A8_UNORM, 0, D3D11_USAGE_STAGING, D3D11_CPU_ACCESS_READ, &shot_tex_)) return;
         if (FAILED(IDXGISwapChain_GetBuffer(swap_, 0, IID_ID3D11Texture2D, (void **)bb.out()))) return;
         ID3D11DeviceContext_CopySubresourceRegion(ctx_, (ID3D11Resource *)shot_tex_, 0, 0, 0, 0, (ID3D11Resource *)bb.get(), 0, &box);
         if (FAILED(ID3D11DeviceContext_Map(ctx_, (ID3D11Resource *)shot_tex_, 0, D3D11_MAP_READ, 0, &m))) return;
-        _snprintf(path, sizeof path, "%sscreenshots", g_dir);
-        CreateDirectoryA(path, NULL);
-        GetLocalTime(&t);
-        _snprintf(path, sizeof path, "%sscreenshots\\nba2001_%04u%02u%02u_%02u%02u%02u_%03d.bmp", g_dir, t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond, ++shot_count_);
-        f = CreateFileA(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-        /* the whole file is put together in memory and written in one go: written a row at a time, a 3840x2160
-           picture held the game up for 1.4 s on a test PC (2,160 small writes to a slow drive) */
-        line = (BYTE *)zalloc(sizeof fh + sizeof ih + (size_t)row * g_pic.rh);
-        if (f != INVALID_HANDLE_VALUE && line) {
-            BYTE *out = line + sizeof fh + sizeof ih;
-            memset(&fh, 0, sizeof fh); memset(&ih, 0, sizeof ih);
-            fh.bfType = 0x4D42; fh.bfOffBits = sizeof fh + sizeof ih; fh.bfSize = fh.bfOffBits + row * g_pic.rh;
-            ih.biSize = sizeof ih; ih.biWidth = (LONG)g_pic.rw; ih.biHeight = (LONG)g_pic.rh; ih.biPlanes = 1; ih.biBitCount = 24; ih.biSizeImage = row * g_pic.rh;
-            memcpy(line, &fh, sizeof fh); memcpy(line + sizeof fh, &ih, sizeof ih);
-            for (y = (int)g_pic.rh - 1; y >= 0; y--, out += row) {        /* a BMP runs bottom to top */
-                const BYTE *in = (const BYTE *)m.pData + (size_t)y * m.RowPitch;
-                for (x = 0; x < g_pic.rw; x++) { out[x * 3] = in[x * 4]; out[x * 3 + 1] = in[x * 4 + 1]; out[x * 3 + 2] = in[x * 4 + 2]; }
-            }
-            WriteFile(f, line, fh.bfSize, &wr, NULL);
-            g_log.line("screenshot: %s (%lux%lu)", path, g_pic.rw, g_pic.rh);
-        } else g_log.line("screenshot: could not write %s (error %lu)", path, GetLastError());
-        if (f != INVALID_HANDLE_VALUE) CloseHandle(f);
-        if (line) HeapFree(GetProcessHeap(), 0, line);
+        /* standard 9: a PNG, written by the kit on a thread of its own (the pixels are copied first) */
+        bool ok = kit::screenshot(kit_dir(g_dir), L"ultnbalive2001", m.pData, (int)g_pic.rw, (int)g_pic.rh, (int)m.RowPitch, true);
+        g_log.line("screenshot: %s (%lux%lu, PNG)", ok ? "being saved to screenshots" : "could NOT be saved", g_pic.rw, g_pic.rh);
         ID3D11DeviceContext_Unmap(ctx_, (ID3D11Resource *)shot_tex_, 0);
     }
 
@@ -930,7 +979,7 @@ public:
         if (fps < 0) {
             fps = (int)g_settings.get_int("MaxFps", 60);
             if (fps > 0 && fps < 10) fps = 10;
-            if (fps > 0) timer = CreateWaitableTimerExA(NULL, NULL, 2 /* high resolution */, TIMER_ALL_ACCESS);
+            if (fps > 0 && !timer) timer = CreateWaitableTimerExA(NULL, NULL, 2 /* high resolution */, TIMER_ALL_ACCESS);
             g_log.line("frame rate limit: %d a second%s", fps, fps <= 0 ? " (none)" : timer ? "" : " (plain Sleep)");
         }
         if (g_core) g_core->max_fps = fps;                         /* the core's step lock counts by it */
@@ -997,9 +1046,9 @@ public:
             ps_next_ = ps_gamma_;
         }
         if (crt_ > 0 && !crt_tex_ && ps_crt_down_ && ps_crt_hyllian_ && ps_crt_vga_) {      /* made at first use and after each change of display */
-            if (!tex(crt_w_, 480, DXGI_FORMAT_B8G8R8A8_UNORM, D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE, D3D11_USAGE_DEFAULT, 0, &crt_tex_) ||
+            if (!tex(crt_w_, crt_h_, DXGI_FORMAT_B8G8R8A8_UNORM, D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE, D3D11_USAGE_DEFAULT, 0, &crt_tex_) ||
                 FAILED(ID3D11Device_CreateRenderTargetView(dev_, (ID3D11Resource *)crt_tex_, NULL, &crt_v_)) ||
-                FAILED(ID3D11Device_CreateShaderResourceView(dev_, (ID3D11Resource *)crt_tex_, NULL, &crt_srv_))) { g_log.line("CRT filter: could not make its %lux480 picture; off", crt_w_); crt_ = 0; }
+                FAILED(ID3D11Device_CreateShaderResourceView(dev_, (ID3D11Resource *)crt_tex_, NULL, &crt_srv_))) { g_log.line("CRT filter: could not make its %lux%lu picture; off", crt_w_, crt_h_); crt_ = 0; }
             crt_said_ = 0;
         }
         if (crt_ > 0 && crt_v_ && crt_srv_) {
@@ -1008,23 +1057,31 @@ public:
             float c[20];
             int gamma = ps_next_ == ps_gamma_;
             memset(c, 0, sizeof c);
-            c[15] = (float)crt_w_; c[16] = gamma ? 1.0f : 0.0f;
+            c[15] = (float)crt_w_; c[16] = gamma ? 1.0f : 0.0f; c[17] = (float)crt_h_; c[18] = crt_h_ < 480 || g_pic.th > 5 * crt_h_ ? 4.0f : 2.0f;
+            c[19] = fit_.mask_only ? 1.0f : 0.0f;
             if (SUCCEEDED(ID3D11DeviceContext_Map(ctx_, (ID3D11Resource *)cb_, 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) { memcpy(m.pData, c, sizeof c); ID3D11DeviceContext_Unmap(ctx_, (ID3D11Resource *)cb_, 0); }
             ID3D11DeviceContext_PSSetConstantBuffers(ctx_, 0, 1, &cb_);
             ps_next_ = ps_crt_down_;
-            quad(src, crt_v_, bs_off_, 0, 0, crt_w_, 480, samp_linear_);
+            quad(src, crt_v_, bs_off_, 0, 0, crt_w_, crt_h_, samp_linear_);
             if (crt_vga_) ps_next_ = ps_crt_vga_;
             else {
                 ps_next_ = ps_crt_hyllian_;
                 if (crt_ == 2) { c[4] = 0.62f; c[5] = 1.00f; c[6] = 1.00f; c[7] = 1.40f; c[8] = 1.0f; }         /* sharp: Catmull-Rom, beam profile 1 */
                 else if (crt_ == 3) { c[4] = 0.72f; c[5] = 1.00f; c[6] = 1.00f; c[7] = 1.20f; c[8] = 0.0f; }    /* soft: Hermite, beam profile 2 */
-                else { c[4] = 0.85f; c[5] = 0.95f; c[6] = 1.30f; c[7] = 2.50f; c[8] = 0.0f; }                   /* auto: the file's own values */
+                else { c[4] = 0.85f; c[5] = 0.95f; c[6] = 1.30f; c[7] = 2.50f; c[8] = 0.0f; }                   /* standard: the file's own values */
                 c[9] = 0.55f; c[10] = 2.4f; c[11] = 2.0f;                                                   /* mask, gamma in, gamma out */
+                if (crt_res_ > 480 && !fit_.mask_only) {
+                    /* a good monitor: fainter lines (beam), a finer mask, and a gain that keeps the filter's brightness at sd */
+                    static const float kBeam[2][3][2] = { { { 0.61f, 1.675f }, { 0.53f, 1.110f }, { 0.54f, 0.839f } },        /* hd: standard, sharp, soft */
+                                                          { { 0.51f, 1.334f }, { 0.49f, 0.974f }, { 0.49f, 0.723f } } };      /* fullhd */
+                    const float *b = kBeam[crt_res_ > 720][crt_ - 1];
+                    c[4] = b[0]; c[7] = b[1]; c[9] = crt_res_ > 720 ? 0.32f : 0.42f;
+                }
             }
-            c[12] = 2.0f; c[13] = (float)g_pic.px; c[14] = (float)g_pic.py; c[16] = 0.0f;
+            c[12] = 2.0f; c[13] = (float)g_pic.px; c[14] = (float)g_pic.py; c[16] = crt_shift_;
             if (SUCCEEDED(ID3D11DeviceContext_Map(ctx_, (ID3D11Resource *)cb_, 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) { memcpy(m.pData, c, sizeof c); ID3D11DeviceContext_Unmap(ctx_, (ID3D11Resource *)cb_, 0); }
             quad(crt_srv_, swap_v_, bs_off_, g_pic.px, g_pic.py, g_pic.rw, g_pic.rh, samp_point_);
-            if (!crt_said_) { crt_said_ = 1; g_log.line("CRT filter: %s, its picture %lux480, shown %lux%lu at (%d,%d)", crt_vga_ ? "vga-1080p (two lines a game line)" : crt_ == 2 ? "crt-hyllian sharp" : crt_ == 3 ? "crt-hyllian soft" : "crt-hyllian", crt_w_, g_pic.rw, g_pic.rh, g_pic.px, g_pic.py); }
+            if (!crt_said_) { crt_said_ = 1; g_log.line("CRT filter: %s, its picture %lux%lu, shown %lux%lu at (%d,%d)", crt_vga_ ? "vga-1080p (two lines a game line)" : crt_ == 2 ? "crt-hyllian sharp" : crt_ == 3 ? "crt-hyllian soft" : "crt-hyllian", crt_w_, crt_h_, g_pic.rw, g_pic.rh, g_pic.px, g_pic.py); }
         } else
         quad(src, swap_v_, bs_off_, g_pic.px, g_pic.py, g_pic.rw, g_pic.rh, samp);
         extras();
@@ -1270,10 +1327,21 @@ public:
     {
         LONG want;
         if (!g_core || g_core->size < sizeof(CoreLink) || !dev_) return;
-        want = g_core->crt_want;
-        if (want < 0 || want > 3 || want == crt_) return;
-        crt_ = (int)want;
-        g_log.line("CRT filter: now %s", crt_ == 1 ? "auto" : crt_ == 2 ? "sharp" : crt_ == 3 ? "soft" : "off");
+        if (g_core->settings_count != settings_seen_) {          /* the in-game menu saved settings: read them all again */
+            settings_seen_ = g_core->settings_count;
+            g_core->crt_want = -1;
+            scaling_ = crt_ = scale_ = depth32_ = sharpen_ = held_on_ = trilinear_ = max_fps_ = -1;
+            fps_on_ = (int)g_settings.get_int("ShowFps", 0);
+            g_log.line("settings changed in the game: read again");
+        } else {
+            want = g_core->crt_want;
+            if (crt_ > 0 && crt_match_ != (int)g_core->match_view && (g_core->match_runs || !g_core->match_view) &&
+                !(crt_fit((unsigned)crt_res_, crt_room_, scaling_ == 2, !g_core->match_view) == fit_)) want = crt_;
+                                                             /* the match and the menus at the same size; not yet while the match loads: its loading screen is a menu picture */
+            else if (want < 0 || want > 3 || want == crt_) return;
+            crt_ = (int)want;
+            g_log.line("CRT filter: now %s", crt_ == 1 ? "standard" : crt_ == 2 ? "sharp" : crt_ == 3 ? "soft" : "off");
+        }
         resize(g_pic.gw, g_pic.gh);
         if (back && back->shadow) memset(back->shadow, 0xA5, (size_t)back->pitch * back->h);
         if (back) layer_sync(back);

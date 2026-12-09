@@ -3,6 +3,101 @@
 Owned by the development chat. One section per release, written as the work is done and checked again at the
 release candidate. Every change is listed, original-game faults fixed included (decisions P5).
 
+## Release 6: front end (version 0.4.0, build 20261209.2100)
+
+Status: finalised on 9 Dec 2026. Tested on two PCs: a desktop (3840x2160, 120 Hz) with the Debug builds of every
+candidate and a release install made by the installer over it, and a Windows 11 handheld (1920x1080) with a fresh install
+from the disc's ISO by the installer of this build (the CRT levels checked there). Every item of the candidate checklists
+passed. Not tested: starting the game through a handheld's own launcher (outside what we support).
+
+| Package (in `Builds\Release 0.4.0 (20261209.2100)\`) | SHA-256 |
+|---|---|
+| `ultnbalive2001-0.4.0-setup.exe` | `33bdc4cd743fe471a8174315b723743552357f35381b91485c1309c5090d4b41` |
+| `ultnbalive2001-0.4.0.zip` | `fbbd70decb0eb75cf56d4c7d06dd143a1bd9d1067071e3c5f1b1722252709584` |
+| `ultnbalive2001-0.4.0-debug.zip` | `82b293c38fd7b282515e6c0c7ea315ba1f4c6922b49e0dabe2b3acd420ca7f13` |
+
+The installer carries the zip's seven files and writes them after the disc, so a fresh install needs only the installer.
+To update an install, unzip `ultnbalive2001-0.4.0.zip` into the game folder and start `nbawin.exe`.
+
+### The same in every game
+
+- **Start-up movies and screens skipped by default** (EA Sports movie, intro movie, legal, logos, title); each has a setting to
+  show it again (Enhancements, Start and Exit). The quit question is as before. A setting you had at its old default is reset
+  to the new one when your settings are carried over.
+- **Alt+Enter** switches between full screen and a window, and is remembered.
+- **Display scaling:** the game is no longer blurred at 125%, 150% or 200%; a window is enlarged sharply to match.
+- **The screen does not go to sleep** while the game is in front.
+- **In the background the game is quiet** as well as stopped (`[core] PauseWhenAway=1`; 0 = as the original, the sound plays on).
+- **Screenshots are PNG** (Page Down), `screenshots\ultnbalive2001_<date>.png`.
+- **Safe start:** hold Shift as the game starts. That run only: the game as it shipped, in a window, with only the fixes it
+  needs. A message says so; your settings file is not changed.
+- **Logs in every build:** `logs\ultnbalive2001.log` with the version, Windows version, graphics card and driver, and the exit
+  code, but no PC name, user name or folder paths (nor in any other log). Debug builds keep their session folders, now
+  without the PC's name.
+- **Saves backed up** before a new version first runs: `backup\<date> before 0.4.0\` in the game folder (saves, databases,
+  profiles, configurations, settings). Never deleted by us. The installer does the same before writing over an install.
+- **The version** is shown on the Enhancements screen.
+
+### No launcher: start the game with `nbawin.exe`
+
+- There is no `NBALive2001.exe` any more: our files are DLLs only, and the game is started with its own `nbawin.exe`
+  (Explorer, a shortcut, Steam as a non-Steam game). Old shortcuts to `NBALive2001.exe` need to point at `nbawin.exe`.
+- Our `dinput.dll` in the game folder starts our fixes before any of the game's code runs, and passes DirectInput on to
+  Windows. It checks the exe and our other files as the launcher did. The disc's SafeDisc exe cannot be refused this way
+  (Windows does not load our file with it; Windows 10 and 11 do not run it anyway, and the installer refuses it).
+- New names: the core is `ultnbalive2001_core.dll`, the settings file `ultnbalive2001.ini` (made from
+  `ultnbalive2001.ini.default`), the Debug loggers `ultnbalive2001_thrashlog.dll` and `ultnbalive2001_ddrawlog.dll`.
+- **Your settings come with you.** On the first start, the settings you changed in `nba2001fix.ini` are carried over
+  into `ultnbalive2001.ini`; everything else gets today's defaults. A later version adds its new settings, with their text,
+  to your `ultnbalive2001.ini`.
+- **Files you can delete** after the first start: `NBALive2001.exe`, `nba2001core.dll`, `nba2001fix.ini`,
+  `nba2001fix.ini.default`, `thrashlog.dll`, `ddrawlog.dll`. Nothing is deleted for you. If the old `NBALive2001.exe` is
+  started, the game says to use `nbawin.exe` and runs without the new fixes.
+- Start-up arguments (such as `-window`) go in `[loader] Args=`. A restart from the game's menu starts `nbawin.exe` again.
+- Wine and Proton: launch option `WINEDLLOVERRIDES="dinput,ddraw=n,b" %command%`.
+- Saving settings: the new file is written whole beside the old one and only then takes its place, so a save that fails
+  (a network share, seen on 9 Dec 2026 with build 0930) can no longer lose settings.
+
+### New and changed files
+
+| File | What changed |
+|---|---|
+| `dinput.dll` | New: starts our fixes from the game's own exe (the launcher's work) |
+| `ultnbalive2001_core.dll` | Was `nba2001core.dll`. The Enhancements screen, the start-up and exit skips, saving settings, closing the window, start-up arguments, restart |
+| `ddraw.dll` | Settings read again while the game runs; CRT resolution; closing the window |
+| `ultnbalive2001.ini.default` | Was `nba2001fix.ini.default`. New settings (below); `[launcher]` is now `[loader]` |
+| `ultnbalive2001-0.4.0-setup.exe` | Was `NBALive2001Setup.exe`. Carries the new file set; says to start `nbawin.exe`; backs up the saves of an install it writes over |
+| `NBALive2001.exe` | Gone |
+
+### In the game
+
+- **Enhancements**: a screen of ours in the game's own look, in the list of the bottom bar's settings icon (under Configure
+  Controller), in the menus and in a paused match. Four pages: Picture, 3D Graphics, Sound and Pads, Start and Exit. The right arrow keeps the changes, the
+  left arrow leaves without them. During a match only what can change there is shown.
+- Changes are saved to `ultnbalive2001.ini`; its comments and every other line stay as they were. Almost everything takes effect
+  at once. Widescreen matches, mip maps, the sound buffer and the Windows key block need a restart: the game asks, and Yes
+  starts it again.
+- **CRT filter** (`[ddraw] CRT=off|standard|sharp|soft`; `auto` still works and means `standard`) and a new **CRT resolution**
+  (`CRTResolution=ld|sd|hd|fullhd`): Low Definition (240 lines, a TV of the PS1's time), Standard Definition (480, PS2),
+  High Definition (720) and Full HD (1080, good monitors). The lines are fitted to the screen so that all are equally thick.
+  `Scaling=integer` now works with the CRT filter and gives the exact line count, with a black border where needed. The
+  menus are drawn as Standard Definition when Low Definition is on. High Definition needs a screen of 1440 rows to show its lines,
+  Full HD one of about 1900; smaller screens show only the mask.
+- A pad's right stick button still switches the CRT filter, and the choice is now saved.
+
+### Start-up and exit
+
+- Each on its own (`[core]`), on by default: `SkipEaMovie`, `SkipIntroMovie`, `SkipLegal`, `SkipLogos`, `SkipTitle` (the three
+  pictures stay only while the game loads, not five seconds). `SkipQuitQuestion` is off by default.
+- Original-game fault fixed: Alt+F4 and closing from the taskbar did nothing. They now quit the game, a match included.
+
+### Fixed during testing
+
+- The settings changed in an older `nba2001fix.ini` were not carried over on the first start.
+- Alt+Enter also pressed Enter in the game, which went on to the next screen.
+- Alt+Enter to a window stretched the window's picture over the whole screen; the right Alt key did not work for it.
+- The Enhancements button on the pause menus is gone: the bottom bar's settings list has it there too.
+
 ## Releases 4 and 5: even motion, display extras and graphics options (version 0.3.0, build 20261206.1100)
 
 Status: finalised on 6 Dec 2026. Tested on two PCs: a desktop (3840x2160, 120 Hz, G-Sync) with the Debug

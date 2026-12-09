@@ -20,6 +20,11 @@
 #define NBA2001_STR2(x) #x
 #define NBA2001_STR(x) NBA2001_STR2(x)
 #define NBA2001_BUILD_NAME (NBA2001_DEBUG ? "Debug" : "Main")
+#if NBA2001_DEBUG
+#define NBA2001_DEBUG_WORD " Debug"
+#else
+#define NBA2001_DEBUG_WORD ""
+#endif
 #define NBA2001_VERSION NBA2001_STR(NBA2001_VERSION_MAJOR) "." NBA2001_STR(NBA2001_VERSION_MINOR) "." NBA2001_STR(NBA2001_VERSION_PATCH)
 #define NBA2001_VERSION_LINE NBA2001_VERSION " (" NBA2001_BUILD_STAMP ")"
 
@@ -33,21 +38,23 @@
 
 /*
  * Log sessions (0.7.10): every game start writes its logs to its own folder,
- *   <dir>logs\<YYYY-MM-DD_HHMMSS>_<version>_<Main|Debug>_<computer name>\<name>
+ *   <dir>logs\<YYYY-MM-DD_HHMMSS>_<version>_<Main|Debug>[_<computer name>, on our test PCs only]\<name>
  * so logs from earlier starts and builds are never overwritten. The folder name travels in
- * the environment variable NBA2001_LOG_SESSION: the launcher sets a new one before each game
- * start (the game's DLLs inherit it); a game started without the launcher makes its own in
- * the first module that logs. logs\latest.txt names the newest session folder.
+ * the environment variable NBA2001_LOG_SESSION: the first of our modules
+ * that logs sets it (the others find it there); a restart from the game's menu clears it. logs\latest.txt names the newest session folder.
  */
 static __inline void nba2001_log_session_new(char *out, size_t size)
 {
     SYSTEMTIME t;
-    char pc[64] = "PC", *c;
-    DWORD n = sizeof pc;
+    char pc[64] = "_", test[MAX_PATH], *c;
+    DWORD n = sizeof pc - 1;
     GetLocalTime(&t);
-    if (!GetComputerNameA(pc, &n)) strcpy(pc, "PC");
-    for (c = pc; *c; c++) if (!((*c >= 'A' && *c <= 'Z') || (*c >= 'a' && *c <= 'z') || (*c >= '0' && *c <= '9') || *c == '-')) *c = '-';
-    _snprintf(out, size, "%04u-%02u-%02u_%02u%02u%02u_%s_%s_%s", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond,
+    /* the PC's name only on our test PCs (ult-test.txt in the game folder): public logs hold no names (standard 10) */
+    GetModuleFileNameA(NULL, test, sizeof test - 16);
+    if ((c = strrchr(test, '\\'))) strcpy(c + 1, "ult-test.txt");
+    if (GetFileAttributesA(test) == INVALID_FILE_ATTRIBUTES || !GetComputerNameA(pc + 1, &n)) pc[0] = 0;
+    for (c = pc + 1; *c; c++) if (!((*c >= 'A' && *c <= 'Z') || (*c >= 'a' && *c <= 'z') || (*c >= '0' && *c <= '9') || *c == '-')) *c = '-';
+    _snprintf(out, size, "%04u-%02u-%02u_%02u%02u%02u_%s_%s%s", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond,
               NBA2001_VERSION, NBA2001_BUILD_NAME, pc);
     out[size - 1] = 0;
     SetEnvironmentVariableA("NBA2001_LOG_SESSION", out);

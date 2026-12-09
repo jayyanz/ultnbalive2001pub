@@ -30,7 +30,7 @@
  * (Release 3): namespace nba2001::ddrawlog, classes VTables, SeenTable and CallLog; the log file
  * is common/nba2001_log.h. extern "C" only where a name is used from outside: the generated
  * thunks and the two names their assembly calls (dl_enter, dl_leave), the five DL_ exports
- * (ddraw.def, ddrawlog.def) and DllMain.
+ * (ddraw.def, ultnbalive2001_ddrawlog.def) and DllMain.
  */
 #include "nba2001_cxx.h"
 #define WIN32_LEAN_AND_MEAN
@@ -494,7 +494,7 @@ public:
         return fr->ret;
     }
 
-    /* Under our own wrapper (as ddrawlog.dll, Debug build, [ddraw] CallLog=1) the wrapper's standard entry
+    /* Under our own wrapper (as ultnbalive2001_ddrawlog.dll, Debug build, [ddraw] CallLog=1) the wrapper's standard entry
        points lead back here, so its NBA2001_ entry points are used: the same functions without the detour. */
     FARPROC real(const char *name)
     {

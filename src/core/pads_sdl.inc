@@ -35,13 +35,25 @@
    .def file, so a global name would be exported. */
 static volatile LONG g_movie_playing __asm__("_nba2001_movie_playing") __attribute__((used));
 static void *g_movie_return __asm__("_nba2001_movie_return") __attribute__((used));
+/* [core] SkipEaMovie, SkipIntroMovie (Release 6): not played at all. Told by the return address which call this is. */
+static int __cdecl movie_skip(uint32_t back) __asm__("_nba2001_movie_skip") __attribute__((used));
+static int __cdecl movie_skip(uint32_t back)
+{
+    const char *key = back == 0x004F6D46 ? "SkipEaMovie" : back == 0x004F6DAD ? "SkipIntroMovie" : NULL;
+    int skip = key && g_settings.get_int(key, 1);
+    if (key) g_log.line("start-up: %s=%d", key, skip);
+    return skip;
+}
 __asm__(".text\n_nba2001_movie_stub:\n"
+        "    pushal\n    pushl 32(%esp)\n    call _nba2001_movie_skip\n    addl $4, %esp\n"
+        "    testl %eax, %eax\n    popal\n    jnz 1f\n"
         "    incl _nba2001_movie_playing\n"
         "    popl _nba2001_movie_return\n"
         "    movl $0x00614910, %eax\n"
         "    call *%eax\n"
         "    decl _nba2001_movie_playing\n"
-        "    jmp *_nba2001_movie_return\n");
+        "    jmp *_nba2001_movie_return\n"
+        "1:  ret $4\n");
 extern "C" void movie_stub(void) __asm__("_nba2001_movie_stub");
 
 constexpr int kPads = 4;
@@ -102,6 +114,18 @@ public:
         g_log.line("pads: SDL3 game pads in place of DirectInput's joysticks (%d places, dead zone %d%%, rumble %s, strength %d%%)", kPads,
                    g_pads_ini.get_int("DeadZone", 0), rumble_ ? "on" : "off", strength_);
         return true;
+    }
+
+    /* the settings the in-game menu can change, read again */
+    void reload()
+    {
+        if (!ok_) return;
+        Lock lock(cs_);
+        dead_ = g_pads_ini.get_int("DeadZone", 0) * 32768 / 100;
+        extras_ = g_pads_ini.get_int("Extras", 1);
+        rumble_ = g_pads_ini.get_int("Rumble", 1);
+        strength_ = g_pads_ini.get_int("RumbleStrength", 100);
+        strength_ = strength_ < 0 ? 0 : strength_ > 200 ? 200 : strength_;
     }
 
     /* keep the four places in step with what SDL has; at most once every 4 ms unless forced */

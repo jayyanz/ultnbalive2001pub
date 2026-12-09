@@ -1,6 +1,6 @@
 /*
  * What the core and the wrapper share at run time (C++ style level 1, Release 3): the time since
- * the start, the log file written a line at a time, a section of nba2001fix.ini, and a module's
+ * the start, the log file written a line at a time, a section of ultnbalive2001.ini, and a module's
  * import table. Include after nba2001_types.h.
  *
  * Everything is in an unnamed namespace: the core has no .def file, so the linker exports every
@@ -12,7 +12,11 @@
 
 #include <stdarg.h>
 #include <string.h>
+#include <stdlib.h>
 #include "nba2001_types.h"
+#ifdef NBA2001_KIT
+#include "nba2001_kit.h"
+#endif
 
 namespace nba2001 {
 namespace {
@@ -39,8 +43,10 @@ class LineLog {
 public:
     enum { kLongestLine = 2400 };
 
-    /* line_cap: lines are cut at this length, kLongestLine at most */
-    void init(const Stopwatch *time, int line_cap) { cs_.init(); file_ = INVALID_HANDLE_VALUE; time_ = time; line_cap_ = line_cap; }
+    /* line_cap: lines are cut at this length, kLongestLine at most. redact (may be null): takes the PC name, user name and
+       folder paths out of a line, in place (standard 10: logs hold no personal details, but on our test PCs) */
+    void init(const Stopwatch *time, int line_cap, void (*redact)(char *, int) = NULL)
+    { cs_.init(); file_ = INVALID_HANDLE_VALUE; time_ = time; line_cap_ = line_cap; redact_ = redact; }
     void open(const char *path)
     {
         file_ = CreateFileA(path, GENERIC_WRITE, FILE_SHARE_READ, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
@@ -57,6 +63,7 @@ public:
         n += _vsnprintf(buf + n, line_cap_ - n - 3, fmt, ap);
         va_end(ap);
         if (n < 0 || n > line_cap_ - 3) n = line_cap_ - 3;
+        if (redact_) { buf[n] = 0; redact_(buf, line_cap_ - 3); n = (int)strlen(buf); }
         buf[n++] = '\r';
         buf[n++] = '\n';
         Lock lock(cs_);
@@ -68,18 +75,29 @@ private:
     CriticalSection cs_;
     const Stopwatch *time_;
     int line_cap_;
+    void (*redact_)(char *, int);
 };
 
-/* One section of nba2001fix.ini in the game folder. */
+/* One section of ultnbalive2001.ini in the game folder. Through the kit where it is built in (a safe start's values
+   included), through Windows' profile functions in the loader. */
 class IniSection {
 public:
     void init(const char *game_dir, const char *section)
     {
-        _snprintf(path_, sizeof path_, "%snba2001fix.ini", game_dir);
+        _snprintf(path_, sizeof path_, "%sultnbalive2001.ini", game_dir);
         section_ = section;
+#ifdef NBA2001_KIT
+        kit_settings(game_dir);
+#endif
     }
+#ifdef NBA2001_KIT
+    int get_int(const char *key, int def) const { std::string v = kit::get(section_, key, ""); char *e; long n = strtol(v.c_str(), &e, 10); return e == v.c_str() ? (v.empty() ? def : 0) : (int)n; }
+    void get_text(const char *key, const char *def, char *out, int cap) const { std::string v = kit::get(section_, key, def); _snprintf(out, (size_t)cap, "%s", v.c_str()); out[cap - 1] = 0; }
+    bool set(const char *key, const char *value) const { return kit::set(section_, key, value); }
+#else
     int get_int(const char *key, int def) const { return (int)GetPrivateProfileIntA(section_, key, def, path_); }
     void get_text(const char *key, const char *def, char *out, int cap) const { GetPrivateProfileStringA(section_, key, def, out, (DWORD)cap, path_); }
+#endif
 
 private:
     char path_[MAX_PATH];

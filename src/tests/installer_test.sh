@@ -14,13 +14,13 @@
 #        missing arguments (1)
 #   R1.3 cancel mid-copy from the window: no partial file, and a second run over the same folder completes
 #   R1.4 install folder with spaces
-#   0.3.0: the fix files the installer carries are written and match dist/Main by SHA-256; no nba2001fix.ini
+#   0.3.0: the fix files the installer carries are written and match dist/Main by SHA-256; no ultnbalive2001.ini
 #   0.3.0: the disc as a Joliet .iso and as a raw .bin with its .cue installs the same files, byte for byte; a
 #          file that is not a CD image and another CD image are refused (needs genisoimage)
 set -u
 HERE=$(cd "$(dirname "$0")" && pwd)
 W=$1; EXE=$2; EARLY=$3; LATE=$4
-SETUP="$HERE/../dist/Setup/NBALive2001Setup.exe"
+SETUP=$(ls "$HERE"/../dist/Setup/ultnbalive2001-*-setup.exe)
 FAIL=0
 ok()   { echo "PASS  $1"; }
 bad()  { echo "FAIL  $1"; FAIL=1; }
@@ -37,8 +37,8 @@ expect() {   # $1 disc folder
         '^(setup|directx|support|autorun|ndat|edocs)/|^(nbawin\.exe|autorun\.exe|autorun\.inf|nba_uninst\.exe|nbawin\.ico|secdrv\.sys|drvmgt\.dll|automenu\.(exe|apm|ico)|[0-9]{8}\.(tmp|016|256))$' \
         | sort)
 }
-FIX="NBALive2001.exe nba2001core.dll ddraw.dll nba2001fix.ini.default SDL3.dll SDL3-LICENSE.txt CRT-SHADERS-LICENSE.txt"
-installed() { (cd "$1" && find . -type f | sed 's|^\./||' | grep -vE '^(nbawin\.exe|logs/install\.log|NBALive2001\.exe|nba2001core\.dll|ddraw\.dll|nba2001fix\.ini\.default|SDL3\.dll|SDL3-LICENSE\.txt|CRT-SHADERS-LICENSE\.txt)$' | sort); }
+FIX="dinput.dll ultnbalive2001_core.dll ddraw.dll ultnbalive2001.ini.default SDL3.dll SDL3-LICENSE.txt CRT-SHADERS-LICENSE.txt"
+installed() { (cd "$1" && find . -type f | sed 's|^\./||' | grep -vE '^(nbawin\.exe|logs/install\.log|dinput\.dll|ultnbalive2001_core\.dll|ddraw\.dll|ultnbalive2001\.ini\.default|SDL3\.dll|SDL3-LICENSE\.txt|CRT-SHADERS-LICENSE\.txt)$' | sort); }
 run() { wine "$SETUP" "$@" >/dev/null 2>&1; echo $?; }
 
 for P in early late; do
@@ -63,7 +63,7 @@ for P in early late; do
     grep -q "install complete" "$T/logs/install.log" && ok "$P pressing: log says complete" || bad "$P pressing: log"
     fx=0; for f in $FIX; do cmp -s "$T/$f" "$HERE/../dist/Main/$f" || { fx=1; echo "      fix file $f missing or not dist/Main's"; }; done
     check "$P pressing: the 7 fix files written, each the same as dist/Main's" "$fx" 0
-    [ -e "$T/nba2001fix.ini" ] && bad "$P pressing: nba2001fix.ini was written" || ok "$P pressing: no nba2001fix.ini (the launcher makes it)"
+    [ -e "$T/ultnbalive2001.ini" ] && bad "$P pressing: ultnbalive2001.ini was written" || ok "$P pressing: no ultnbalive2001.ini (the loader makes it)"
     ro=$(find "$T" -type f ! -perm -u+w | wc -l)
     check "$P pressing: no read-only files" "$ro" 0
 done
@@ -100,7 +100,10 @@ check "unknown exe refused (3)"        "$(run "/source=$SRC" "/target=$(wp "$W/r
 check "not the disc refused (2)"       "$(run "/source=$(wp "$W/install early")" "/target=$(wp "$W/r2")" "/exe=$NL" /quiet)" 2
 check "drive root refused (4)"         "$(run "/source=$SRC" '/target=Z:\' "/exe=$NL" /quiet)" 4
 check "existing install refused (4)"   "$(run "/source=$SRC" "/target=$(wp "$W/install early")" "/exe=$NL" /quiet)" 4
+echo "a save" > "$W/install early/saves/mine.sav"; mkdir -p "$W/install early/db/workdb"; echo "x" > "$W/install early/db/workdb/a.dbf"
 check "existing install, /overwrite (0)" "$(run "/source=$SRC" "/target=$(wp "$W/install early")" "/exe=$NL" /quiet /overwrite)" 0
+b=$(ls -d "$W/install early/backup/"*" before "* 2>/dev/null | head -1)
+[ -n "$b" ] && cmp -s "$b/saves/mine.sav" "$W/install early/saves/mine.sav" && [ -f "$b/db/workdb/a.dbf" ] && ok "existing install: saves backed up first (standard 40)" || bad "existing install: no backup of the saves"
 check "missing arguments (1)"          "$(run "/source=$SRC" /quiet)" 1
 [ -e "$W/r1/nbawin.exe" ] && bad "refused exe was copied"
 

@@ -58,7 +58,18 @@ public:
         Lock lock(cs_);
         if (playing_ || !stream_) return;
         playing_ = true;
-        g_sdl.ResumeAudioStreamDevice(stream_);
+        if (!muted_) g_sdl.ResumeAudioStreamDevice(stream_);
+    }
+
+    /* standard 39: quiet while another program is in front. The device stops taking sound, so the play position stops
+       too and the game's mixing waits, as its picture does; it carries on where it was. */
+    void mute(bool quiet)
+    {
+        Lock lock(cs_);
+        if (muted_ == quiet) return;
+        muted_ = quiet;
+        if (!stream_ || !playing_) return;
+        if (quiet) g_sdl.PauseAudioStreamDevice(stream_); else g_sdl.ResumeAudioStreamDevice(stream_);
     }
 
     /* the game has filled n bytes of its buffer */
@@ -118,6 +129,7 @@ private:
     bool playing_;
     DWORD frame_bytes_, rate_, ring_bytes_, extra_bytes_, max_queued_;
     int latency_ms_;
+    bool muted_;
     ULONGLONG written_;
     unsigned long puts_, underruns_;
     double next_report_;

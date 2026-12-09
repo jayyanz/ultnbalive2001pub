@@ -1,4 +1,4 @@
-LIBRARY thrashlog.dll
+LIBRARY ultnbalive2001_thrashlog.dll
 EXPORTS
     _THRASH_about@0=tthunk_0 @1
     _THRASH_clearwindow@0=tthunk_1 @2

@@ -1,4 +1,4 @@
-"""Generate the call thunks and .def file for thrash_log (thrashlog.dll).
+"""Generate the call thunks and .def file for thrash_log (ultnbalive2001_thrashlog.dll).
 
 Input: thrash_exports.txt, the 45 decorated stdcall names NBA Live 2001's THRASH
 driver dx7z.dll exports (the exe uses 40 of them).
@@ -47,7 +47,7 @@ for i, n in enumerate(names):
 c += [');', '']
 (here / 'thrash_thunks.inc').write_text('\n'.join(c).replace('%%', '%') + '\n')
 
-d = ['LIBRARY thrashlog.dll', 'EXPORTS']
+d = ['LIBRARY ultnbalive2001_thrashlog.dll', 'EXPORTS']
 d += ['    %s=tthunk_%d @%d' % (n, i, i + 1) for i, n in enumerate(names)]
 (here / 'thrash.def').write_text('\n'.join(d) + '\n')
 print('generated', len(names), 'thrash thunks')

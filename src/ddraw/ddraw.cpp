@@ -18,7 +18,7 @@
  *    textures by SetSurfaceDesc and Blt) is stage B.
  *
  * Direct3D 11 is loaded at run time (d3d11.dll is not a Windows 98 import).
- * Log: logs\<session>\ddraw.log ([ddraw] Log=0/1 in nba2001fix.ini; default on in the Debug build).
+ * Log: logs\<session>\ddraw.log ([ddraw] Log=0/1 in ultnbalive2001.ini; default on in the Debug build).
  * Restricted C++ (README "C++ rules"), style level 1 (Release 3): namespace nba2001::wrapper; the
  * renderer is class Renderer (d3d11_render.inc), with Picture for the sizes; Stopwatch, LineLog,
  * IniSection and ImportTable come from common/nba2001_runtime.h; CallTimer times our entry points.
@@ -43,6 +43,7 @@
 #include "nba2001_types.h"
 #include "nba2001_runtime.h"
 #include "nba2001_link.h"
+#include "crt_fit.h"
 #include <dwmapi.h>
 
 extern "C" {
@@ -67,7 +68,7 @@ namespace wrapper {
 namespace {
 Stopwatch g_time;
 LineLog g_log;                 /* logs\<session>\ddraw.log */
-IniSection g_settings;         /* nba2001fix.ini, section [ddraw] */
+IniSection g_settings;         /* ultnbalive2001.ini, section [ddraw] */
 }
 static CoreLink *g_core;       /* the core, once found (common/nba2001_link.h); NULL without it */
 static char g_dir[MAX_PATH];   /* the game folder, with a trailing backslash */
@@ -1055,7 +1056,7 @@ HRESULT WINAPI DW_DirectDrawEnumerateA(LPDDENUMCALLBACKA cb, LPVOID ctx)
 namespace nba2001 {
 namespace wrapper {
 /*
- * The standard entry points. Debug build with [ddraw] CallLog=1: they go through ddrawlog.dll (ddraw_log, the
+ * The standard entry points. Debug build with [ddraw] CallLog=1: they go through ultnbalive2001_ddrawlog.dll (ddraw_log, the
  * DirectX 7 call logger of the Release 2 spikes), which logs every call dx7z.dll makes and passes it on to
  * this wrapper through the NBA2001_ entry points (the same functions, exported a second time). Otherwise
  * they are those functions directly. The logger writes logs\ddraw_log.txt and logs\ddraw_log_summary.txt.
@@ -1070,7 +1071,7 @@ static FARPROC calllog(const char *name)
             char path[MAX_PATH];
             _snprintf(path, sizeof path, "%sddraw.dll", g_dir);
             SetEnvironmentVariableA("NBA2001_DDRAW_REAL", path);          /* the logger's "real" ddraw is this one */
-            _snprintf(path, sizeof path, "%sddrawlog.dll", g_dir);
+            _snprintf(path, sizeof path, "%sultnbalive2001_ddrawlog.dll", g_dir);
             mod = LoadLibraryA(path);
             g_log.line("CallLog=1: %s %s", path, mod ? "loaded" : "could not be loaded; calls are not logged");
             if (mod) state = 1;
@@ -1105,6 +1106,8 @@ HRESULT WINAPI FW_DirectDrawEnumerateA(LPDDENUMCALLBACKA cb, LPVOID ctx)
     return p ? ((HRESULT (WINAPI *)(LPDDENUMCALLBACKA, LPVOID))p)(cb, ctx) : DW_DirectDrawEnumerateA(cb, ctx);
 }
 
+static void ddraw_redact(char *line, int cap) { nba2001::kit_redact(g_dir, line, cap); }
+
 extern "C" BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
 {
     (void)reserved;
@@ -1112,10 +1115,10 @@ extern "C" BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
         char path[MAX_PATH], *s;
         DisableThreadLibraryCalls(inst);
         g_time.init();
-        g_log.init(&g_time, 1500);
         GetModuleFileNameA(NULL, g_dir, sizeof g_dir);
         s = strrchr(g_dir, '\\');
         if (s) s[1] = 0;
+        g_log.init(&g_time, 1500, nba2001::kit_test_pc(g_dir) ? NULL : ddraw_redact);
         g_settings.init(g_dir, "ddraw");
         if (g_settings.get_int("Log", NBA2001_LOG_DEFAULT)) {
             nba2001_log_path(g_dir, "ddraw.log", path, sizeof path);

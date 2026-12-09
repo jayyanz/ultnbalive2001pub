@@ -11,13 +11,13 @@
 #       game crashes going into a match (DittyFix=0) and on quitting one.
 #   GAME=<a copy of the Test Environment, staged from the PC; files made writable (chmod -R u+w)>
 #   DIST=<src/dist>
-#   $GAME/nba2001fix.ini: "[launcher]" and "Quiet=1" (refusals are logged, not shown), plus what the run needs.
+#   $GAME/ultnbalive2001.ini: "[loader]" and "Quiet=1" (refusals are logged, not shown), plus what the run needs.
 #
 # The game needs a Wine virtual desktop: Xvfb cannot change display mode, and dx7z.dll crashes
 # (null read at dx7z+0x96D5) when SetDisplayMode(640x480, 16 bits) fails.
-# ddraw=n,b makes Wine load our ddraw.dll from the game folder (and lets the launcher read its version).
+# dinput,ddraw=n,b makes Wine load our two from the game folder; the game is started by nbawin.exe itself.
 #
-#   start <WxH> [Main|Debug]   copy that build into GAME, start the launcher in a desktop of that size,
+#   start <WxH> [Main|Debug]   copy that build into GAME, start the game in a desktop of that size,
 #                              skip the movies; returns at the main menu (about 50 s)
 #   c <x> <y>                  click, in the game's 640x480 coordinates (mapped to the 4:3 picture)
 #   k <key>                    press a key (xdotool name), held long enough for the game to see it
@@ -27,7 +27,7 @@
 #   quitmatch                  pause menu -> Quit Game -> confirm; back at the main menu
 #   exitgame                   main menu -> Escape -> Exit to Windows
 #   away                       another window (Notepad) takes the front for a few seconds, then closes
-#   logd                       this start's log folder (launcher.log, core.log, ddraw.log, crash.txt)
+#   logd                       this start's log folder (loader.log, core.log, ddraw.log, crash.txt)
 #   stop                       end everything (wineserver -k)
 # Do not press Escape twice at the main menu: the second answers the exit prompt.
 # If the first start of a session takes no clicks (the pointer shows but nothing answers), start again.
@@ -39,7 +39,7 @@
 # Runs on Wine's own ddraw (no wrapper; they reach the starting line-ups and no further) need the game's
 # registry key in the Wine prefix and, for the spike loggers, the real dx7z.dll kept as dx7zreal.dll:
 #   registry                   write the game's key into the Wine prefix (never the PC's registry)
-#   loggers <dist/Spike>       thrashlog.dll as dx7z.dll, ddraw_log as ddraw.dll, in GAME
+#   loggers <dist/Spike>       ultnbalive2001_thrashlog.dll as dx7z.dll, ddraw_log as ddraw.dll, in GAME
 
 : "${GAME:?set GAME to the harness copy of the game}"
 : "${DIST:?set DIST to src/dist}"
@@ -57,9 +57,9 @@ start() {
     SZ=$1; echo "$SZ" > /tmp/harness_size; geom
     mkdir -p /run/user/0; pgrep Xvfb >/dev/null || (Xvfb "$DISPLAY" -screen 0 1920x1080x24 >/dev/null 2>&1 &); sleep 1
     wineserver -k 2>/dev/null; sleep 3                      # a start too soon after a stop may not come up
-    rm -f "$GAME/thrashlog.dll" "$GAME/ddrawlog.dll"; cp "$DIST/${2:-Debug}"/* "$GAME/"
-    (cd "$GAME" && WINEDLLOVERRIDES="ddraw=n,b" WINEDEBUG="${WINEDEBUG:-err+all,fixme-all}" \
-        nohup wine explorer "/desktop=nba$DW,$SZ" "$(winepath -w "$GAME")\\NBALive2001.exe" > "$GAME/wine.log" 2>&1 &)
+    rm -f "$GAME"/ultnbalive2001_*log.dll; cp "$DIST/${2:-Debug}"/* "$GAME/"
+    (cd "$GAME" && WINEDLLOVERRIDES="dinput,ddraw=n,b" WINEDEBUG="${WINEDEBUG:-err+all,fixme-all}" \
+        nohup wine explorer "/desktop=nba$DW,$SZ" "$(winepath -w "$GAME")\\nbawin.exe" > "$GAME/wine.log" 2>&1 &)
     sleep 16; c 320 240; sleep 2; k Escape; sleep 30
 }
 tomatch() { c 152 201; sleep 6; c 625 456; sleep 7; c 625 456; sleep 8; c 625 456; sleep 14; c 625 456; sleep 55; k Return; sleep 20; }
@@ -79,5 +79,5 @@ registry() {
 }
 loggers() {
     [ -f "$GAME/dx7zreal.dll" ] || mv "$GAME/dx7z.dll" "$GAME/dx7zreal.dll"
-    cp "$1/thrashlog.dll" "$GAME/dx7z.dll"; cp "$1/ddraw.dll" "$GAME/ddraw.dll"
+    cp "$1/ultnbalive2001_thrashlog.dll" "$GAME/dx7z.dll"; cp "$1/ddraw.dll" "$GAME/ddraw.dll"
 }

@@ -29,6 +29,7 @@ public:
     const char *(__cdecl *GetCurrentAudioDriver)(void);
     SDL_AudioStream *(__cdecl *OpenAudioDeviceStream)(SDL_AudioDeviceID, const SDL_AudioSpec *, void *, void *);
     bool (__cdecl *ResumeAudioStreamDevice)(SDL_AudioStream *);
+    bool (__cdecl *PauseAudioStreamDevice)(SDL_AudioStream *);
     bool (__cdecl *PutAudioStreamData)(SDL_AudioStream *, const void *, int);
     int (__cdecl *GetAudioStreamQueued)(SDL_AudioStream *);
     void (__cdecl *DestroyAudioStream)(SDL_AudioStream *);
@@ -82,6 +83,7 @@ public:
             !get(&GetError, "SDL_GetError") || !get(&GetVersionText, "SDL_GetRevision") ||
             !get(&GetCurrentAudioDriver, "SDL_GetCurrentAudioDriver") ||
             !get(&OpenAudioDeviceStream, "SDL_OpenAudioDeviceStream") || !get(&ResumeAudioStreamDevice, "SDL_ResumeAudioStreamDevice") ||
+            !get(&PauseAudioStreamDevice, "SDL_PauseAudioStreamDevice") ||
             !get(&PutAudioStreamData, "SDL_PutAudioStreamData") || !get(&GetAudioStreamQueued, "SDL_GetAudioStreamQueued") ||
             !get(&DestroyAudioStream, "SDL_DestroyAudioStream") || !get(&GetAudioStreamDevice, "SDL_GetAudioStreamDevice") ||
             !get(&GetAudioDeviceFormat, "SDL_GetAudioDeviceFormat")) { dll_ = NULL; return false; }

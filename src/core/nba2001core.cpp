@@ -12,7 +12,7 @@
  *    without a patch. Writes to the virtual key are kept for the
  *    session; writes, creates and deletes anywhere else in the registry are not carried out.
  *  - THRASH driver: the exe asks for "dx7z.dll" by name. Debug build, ThrashLog=1: it gets
- *    thrashlog.dll (thrash_log), which loads the real dx7z.dll.
+ *    ultnbalive2001_thrashlog.dll (thrash_log), which loads the real dx7z.dll.
  *  - File-open log (Debug, LogFileOpens=1): every file the game opens, marked when it is outside
  *    the game folder.
  *
@@ -20,7 +20,7 @@
  *
  *  - Crash report: logs\<session>\crash.txt (see crash_setup).
  *
- * Settings in nba2001fix.ini, section [core]: DittyFix=1/0, CrashReport=1/0, TestCrash=seconds (Debug), Log=0/1 (logs\<session>\core.log, default on in the
+ * Settings in ultnbalive2001.ini, section [core]: DittyFix=1/0, CrashReport=1/0, TestCrash=seconds (Debug), Log=0/1 (logs\<session>\core.log, default on in the
  * Debug build), ThrashLog=0/1, LogFileOpens=0/1, RegistryWrites=0/1 (let real registry writes through).
  *
  * Restricted C++ (README "C++ rules"), style level 1 (Release 3): namespace nba2001::core; classes
@@ -61,7 +61,7 @@ namespace {
 
 Stopwatch g_time;
 LineLog g_log;                 /* logs\<session>\core.log */
-IniSection g_settings;         /* nba2001fix.ini, section [core] */
+IniSection g_settings;         /* ultnbalive2001.ini, section [core] */
 IniSection g_sound_ini;        /* section [sound] */
 IniSection g_pads_ini;         /* section [pads] */
 static bool g_reference_exe;   /* the exe is the NLSC one: its addresses may be used */
@@ -102,6 +102,8 @@ VirtualValues g_values;
 }  /* unnamed namespace */
 
 static char g_exe_dir[MAX_PATH];      /* with trailing backslash */
+static bool g_test_pc;                 /* ult-test.txt in the game folder: logs keep names and paths (our test packages) */
+static void core_redact(char *line, int cap) { kit_redact(g_exe_dir, line, cap); }
 
 /* "EXE!0x00401234" for the game exe, "name.dll+0x1234" for other modules */
 static void addr_name(uint32_t a, char *out, int cap)
@@ -368,9 +370,9 @@ static HMODULE WINAPI h_LoadLibraryA(LPCSTR name)
     CALLER(at);
     if (g_thrashlog && name && !_stricmp(base_name(name), "dx7z.dll")) {
         char path[MAX_PATH];
-        _snprintf(path, sizeof path, "%sthrashlog.dll", g_exe_dir);
+        _snprintf(path, sizeof path, "%sultnbalive2001_thrashlog.dll", g_exe_dir);
         m = o_LoadLibraryA(path);
-        g_log.line("load %s from %s: answered with thrashlog.dll (ThrashLog=1), %s", name, at, m ? "loaded" : "FAILED, loading the real driver");
+        g_log.line("load %s from %s: answered with ultnbalive2001_thrashlog.dll (ThrashLog=1), %s", name, at, m ? "loaded" : "FAILED, loading the real driver");
         if (m) return m;
     }
     m = o_LoadLibraryA(name);
@@ -498,7 +500,7 @@ HRESULT __stdcall di_info_c(void *dev, void *buf) { return di_info(dev, buf); }
  * whether it is attached. ControllerFix=0 gives the original back (the log lines stay).
  */
 #include "sdl3.inc"
-static void link_crt_toggle(void);      /* the pad's right stick button: CRT filter off / auto (below, with the link) */
+static void link_crt_toggle(void);      /* the pad's right stick button: CRT filter off / on (below, with the link) */
 #include "pads_sdl.inc"
 
 struct di_instance {                    /* DIDEVICEINSTANCEA */
@@ -563,15 +565,95 @@ static HRESULT __stdcall di_enum(void *self, DWORD type, di_enum_cb cb, void *ct
     return hr;
 }
 
+/*
+ * Alt+Enter is ours (standard 2: full screen and a window, in the wrapper). The game reads the keyboard through
+ * DirectInput, so it saw the Enter as well and went on to the next screen (a test PC, 9 Dec 2026). Enter, and
+ * the keypad's, is hidden from the game's keyboard while Alt is held, and until that Enter is let go. The two
+ * entries of the keyboard device's method table are replaced in place (as EnumDevices above); the table is
+ * shared by DirectInput's devices, so only the keyboard's own object is filtered.
+ */
+typedef HRESULT (__stdcall *di_qi_fn)(void *self, const GUID *iid, void **out);
+typedef HRESULT (__stdcall *di_state_fn)(void *self, DWORD cb, void *data);
+typedef HRESULT (__stdcall *di_data_fn)(void *self, DWORD cb, void *data, DWORD *n, DWORD flags);
+constexpr int kDiQiSlot = 0, kDiStateSlot = 9, kDiDataSlot = 10;
+/* the keyboard's objects (one per interface the game asked for: IDirectInputDevice, ...2, ...7 have tables of their own) */
+static struct { void **table; di_qi_fn qi; di_state_fn state; di_data_fn data; } g_kt[6];
+static int g_kt_n;
+static void *g_kbd[8];
+static int g_kbd_n, g_kbd_hiding;
+static int alt_down(void) { return (GetAsyncKeyState(VK_MENU) & 0x8000) != 0; }
+static int is_kbd(void *self) { for (int i = 0; i < g_kbd_n; i++) if (g_kbd[i] == self) return 1; return 0; }
+static int kt_find(void *self) { for (int i = 0; i < g_kt_n; i++) if (g_kt[i].table == *(void ***)self) return i; return -1; }
+
+static HRESULT __stdcall kbd_state(void *self, DWORD cb, void *data)
+{
+    int t = kt_find(self);
+    HRESULT hr = t < 0 ? E_FAIL : g_kt[t].state(self, cb, data);
+    if (is_kbd(self) && hr == 0 && data && cb >= 256) {
+        BYTE *k = (BYTE *)data;
+        int enter = (k[0x1C] | k[0x9C]) & 0x80;                 /* DIK_RETURN, DIK_NUMPADENTER */
+        if (enter && alt_down()) g_kbd_hiding = 1;
+        if (!enter) g_kbd_hiding = 0;
+        if (g_kbd_hiding) k[0x1C] = k[0x9C] = 0;
+    }
+    return hr;
+}
+static HRESULT __stdcall kbd_data(void *self, DWORD cb, void *data, DWORD *n, DWORD flags)
+{
+    int t = kt_find(self);
+    HRESULT hr = t < 0 ? E_FAIL : g_kt[t].data(self, cb, data, n, flags);
+    if (is_kbd(self) && SUCCEEDED(hr) && data && n && cb >= 8 && !(flags & 1 /* DIGDD_PEEK */)) {
+        BYTE *d = (BYTE *)data;
+        DWORD i, kept = 0;
+        for (i = 0; i < *n; i++) {
+            DWORD *e = (DWORD *)(d + i * cb);                      /* dwOfs, dwData */
+            if (e[0] == 0x1C || e[0] == 0x9C) {
+                if ((e[1] & 0x80) && alt_down()) g_kbd_hiding = 1;
+                if (g_kbd_hiding) { if (!(e[1] & 0x80)) g_kbd_hiding = 0; continue; }
+            }
+            if (kept != i) memmove(d + kept * cb, e, cb);
+            kept++;
+        }
+        *n = kept;
+    }
+    return hr;
+}
+static void kbd_patch(void *dev);
+static HRESULT __stdcall kbd_qi(void *self, const GUID *iid, void **out)
+{
+    int t = kt_find(self);
+    HRESULT hr = t < 0 ? E_NOINTERFACE : g_kt[t].qi(self, iid, out);
+    if (hr == 0 && out && *out && is_kbd(self)) kbd_patch(*out);   /* the keyboard by another interface */
+    return hr;
+}
+static void kbd_patch(void *dev)
+{
+    void **table = *(void ***)dev;
+    DWORD old;
+    if (!is_kbd(dev) && g_kbd_n < 8) g_kbd[g_kbd_n++] = dev;
+    if (kt_find(dev) >= 0 || g_kt_n >= 6) return;
+    if (!VirtualProtect(table, (kDiDataSlot + 1) * sizeof(void *), PAGE_READWRITE, &old)) return;
+    g_kt[g_kt_n].table = table; g_kt[g_kt_n].qi = (di_qi_fn)table[kDiQiSlot];
+    g_kt[g_kt_n].state = (di_state_fn)table[kDiStateSlot]; g_kt[g_kt_n].data = (di_data_fn)table[kDiDataSlot];
+    g_kt_n++;
+    table[kDiQiSlot] = (void *)kbd_qi; table[kDiStateSlot] = (void *)kbd_state; table[kDiDataSlot] = (void *)kbd_data;
+    VirtualProtect(table, (kDiDataSlot + 1) * sizeof(void *), old, &old);
+    g_log.line("input: Enter hidden from the game's keyboard while Alt is held (Alt+Enter is ours), method table %d", g_kt_n);
+}
+
 /* CreateDevice: our pads for our ids, DirectInput for everything else */
 static HRESULT __stdcall di_create(void *self, const GUID *guid, void **out, void *outer)
 {
+    static const GUID keyboard = { 0x6F1D2B61, 0xD5A0, 0x11CF, { 0xBF, 0xC7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00 } };     /* GUID_SysKeyboard */
     di_create_fn real = NULL;
     void *ours = pad_device(guid);
+    HRESULT hr;
     int i;
     for (i = 0; i < g_dio_n; i++) if (g_dio[i].table == *(void ***)self) real = g_dio[i].real_create;
     if (ours && out) { *out = ours; return 0; }
-    return real ? real(self, guid, out, outer) : E_FAIL;
+    hr = real ? real(self, guid, out, outer) : E_FAIL;
+    if (hr == 0 && guid && out && *out && !outer && !memcmp(guid, &keyboard, sizeof keyboard)) kbd_patch(*out);
+    return hr;
 }
 
 static HRESULT WINAPI h_DirectInputCreateA(HINSTANCE inst, DWORD ver, void **out, void *outer)
@@ -890,6 +972,7 @@ static LONGLONG fl_qpc_us(void)                           /* the performance cou
     return t.QuadPart / f * 1000000 + t.QuadPart % f * 1000000 / f;
 }
 
+static void menu_frame(void);
 static void __cdecl fl_flip_enter(void) { g_fl_t0 = fl_qpc_us(); }
 static void __cdecl fl_flip_leave(void)
 {
@@ -904,6 +987,7 @@ static void __cdecl fl_flip_leave(void)
     }
     g_fl_running = g_fl_passes == 1;
     g_fl_steps = 0; g_fl_passes = 0;
+    menu_frame();
 }
 /*
  * Called in place of the game clock read at the top of the match loop's time step, with what the clock
@@ -913,6 +997,7 @@ static DWORD __cdecl fl_step_note(BYTE *match, DWORD now)
 {
     DWORD rate = *kTickRate ? *kTickRate : 120, steps, tell = now;
     LONG fps = g_link.max_fps;
+    g_link.match_runs = 1;
     if (g_step_lock && g_fl_running && !g_fl_passes && fps > 0 && rate % (DWORD)fps == 0) {
         DWORD want = g_fl_told + rate / (DWORD)fps;           /* one frame's worth of ticks on from what was told last */
         LONG slip = (LONG)(now + g_fl_off - want);            /* how far the real clock is ahead of that */
@@ -1021,6 +1106,8 @@ static void __fastcall wide_apply(void *details, void *edx, void *block)
 {
     (void)edx;
     ((void (__fastcall *)(void *, void *, void *))0x004146D0)(details, NULL, block);
+    g_link.match_runs = 0;
+    g_link.match_view = 1;
     wide_widen();
 }
 /* the same in the three routines that change one in-game setting (0x414930, 0x414990, 0x414F50): they copy the
@@ -1037,6 +1124,7 @@ static void __fastcall wide_apply_menus(void *details, void *edx, void *block)
 {
     (void)edx;
     ((void (__fastcall *)(void *, void *, void *))0x004146D0)(details, NULL, block);
+    g_link.match_view = 0;
     g_wide_hud_w = g_wide_edge_w = *kDetailsWidth;
 }
 /* in place of 0x413B40 (0x4153AA and the three routines above): the details are copied back into the in-game block */
@@ -1306,6 +1394,19 @@ static void __fastcall lod_update(void *mgr, void *edx, void *camera)
     float k = h > 480 ? (float)h / 480.0f : 1.0f;
     int i;
     (void)edx;
+    if (rows && !g_lod_mode && g_lod_f[0].has) {          /* switched to original from the in-game menu: the game's own values back, once */
+        for (i = 0; i < 7; i++) {
+            if (!rows[i]) continue;
+            if (g_lod_f[i].has && *(float *)(rows[i] + 0x4C) == g_lod_f[i].wrote) *(float *)(rows[i] + 0x4C) = g_lod_f[i].orig;
+            if (g_lod_n[i].has && *(int *)(rows[i] + 0x68) == g_lod_n[i].wrote) *(int *)(rows[i] + 0x68) = g_lod_n[i].orig;
+        }
+        if (g_lod_cost[6].has && *(int *)0x0076D8EC == g_lod_cost[6].wrote) *(int *)0x0076D8EC = g_lod_cost[6].orig;
+        for (i = 0; i < 6; i++) {
+            BYTE *v = *(BYTE **)(uintptr_t)(0x0076D984 + 4 * i);
+            if (v && g_lod_cost[i].has && *(int *)(v + 0x18) == g_lod_cost[i].wrote) *(int *)(v + 0x18) = g_lod_cost[i].orig;
+        }
+        memset(g_lod_f, 0, sizeof g_lod_f); memset(g_lod_n, 0, sizeof g_lod_n); memset(g_lod_cost, 0, sizeof g_lod_cost);
+    }
     if (rows && g_lod_mode) {
         for (i = 0; i < 7; i++) {
             if (!rows[i]) continue;
@@ -1339,8 +1440,7 @@ static void lod_setup(void)
     g_settings.get_text("DistanceDetail", "full", v, sizeof v);
     g_lod_mode = !_stricmp(v, "original") ? 0 : !_stricmp(v, "auto") ? 1 : 2;
     g_lod_show = NBA2001_DEBUG && g_settings.get_int("ShowLod", 0);
-    if (!g_lod_mode && !g_lod_show) { g_log.line("distance detail: original (the game's own limits)"); return; }
-    patch_call(0x00412B05, code, (void *)lod_update, g_lod_mode == 2 ? "distance detail: every player at full detail" : g_lod_mode ? "distance detail: limits scaled by the picture's height" : "distance detail: original, watched (ShowLod)");
+    patch_call(0x00412B05, code, (void *)lod_update, g_lod_mode == 2 ? "distance detail: every player at full detail" : g_lod_mode ? "distance detail: limits scaled by the picture's height" : "distance detail: original (the game's own limits)");
 }
 
 /* calls in the match loop's running case (0x610179) and inside one frame (0x419B20, 0x4198A0), timed (TickLog) */
@@ -1665,13 +1765,25 @@ static DWORD WINAPI prof_thread(LPVOID arg)
     }
 }
 
-/* The right stick button of any pad switches the CRT filter between off and auto, at once, as in ultnbalive98.
-   It holds until the game is closed; the ini's CRT= is what the next start begins with. */
+/* The right stick button of any pad switches the CRT filter off and on again, at once, as in ultnbalive98. On is
+   the filter last in use (standard if there was none). Saved to the ini (Release 6), by a thread of its own
+   so that a slow disc does not hold up the game. */
+static bool ini_save(const char *section, const char *key, const char *value);
+static DWORD WINAPI crt_save_thread(LPVOID mode)
+{
+    static const char *const name[4] = { "off", "standard", "sharp", "soft" };
+    ini_save("ddraw", "CRT", name[(int)(intptr_t)mode & 3]);
+    return 0;
+}
 static void link_crt_toggle(void)
 {
-    LONG now = g_link.crt_now;
-    g_link.crt_want = now > 0 ? 0 : 1;
-    g_log.line("pads: right stick button, CRT filter %s", now > 0 ? "off" : "auto");
+    static LONG last = 1;
+    LONG now = g_link.crt_now, want;
+    if (now > 0) last = now;
+    want = now > 0 ? 0 : last;
+    g_link.crt_want = want;
+    g_log.line("pads: right stick button, CRT filter %s", want ? "on" : "off");
+    CloseHandle(CreateThread(NULL, 0, crt_save_thread, (LPVOID)(intptr_t)want, 0, NULL));
 }
 
 static void __cdecl link_ddraw_text(const char *key, const char *def, char *out, int cap)
@@ -1748,11 +1860,11 @@ static void clock_setup(HMODULE exe, int nlsc)
     g_link.ddraw_text = link_ddraw_text;
     g_link.max_fps = 60;                                      /* until the wrapper's first Flip says */
     core_link_publish(&g_link);
-    if (framelog || steplock) frame_hooks(framelog, framelog);
+    if (nlsc) frame_hooks(framelog, framelog);                /* always: the step lock can be switched from the in-game menu */
     if (nlsc) { overlays_setup(); wide_setup(); lod_setup(); card_setup(); }
     if (NBA2001_DEBUG && nlsc && g_settings.get_int("TickLog", 0)) {
         for (n = 0; n < kTwCount; n++)
-            if (!((framelog || steplock) && tw[n].at == 0x00419B11)) patch_call(tw[n].at, tw[n].code, (void *)tw[n].to, tw_name[n]);   /* the step lock and the frame record have the flip */
+            if (tw[n].at != 0x00419B11) patch_call(tw[n].at, tw[n].code, (void *)tw[n].to, tw_name[n]);   /* the step lock and the frame record have the flip */
         g_main_thread = GetCurrentThreadId();               /* the core is loaded on the game's main thread */
         o_Sleep = (void (WINAPI *)(DWORD))ImportTable(exe).hook("KERNEL32.dll", "Sleep", (void *)h_Sleep);
         if (!o_Sleep) o_Sleep = Sleep;
@@ -1784,7 +1896,7 @@ static LPTOP_LEVEL_EXCEPTION_FILTER g_game_filter;
 
 static void crash_line(HANDLE f, const char *fmt, ...)
 {
-    char buf[400];
+    char buf[900];
     DWORD w;
     int n;
     va_list ap;
@@ -1792,6 +1904,7 @@ static void crash_line(HANDLE f, const char *fmt, ...)
     n = _vsnprintf(buf, sizeof buf - 3, fmt, ap);
     va_end(ap);
     if (n < 0 || n > (int)sizeof buf - 3) n = (int)sizeof buf - 3;
+    if (!g_test_pc) { buf[n] = 0; core_redact(buf, (int)sizeof buf - 3); n = (int)strlen(buf); }
     buf[n++] = '\r'; buf[n++] = '\n';
     WriteFile(f, buf, (DWORD)n, &w, NULL);
 }
@@ -1810,8 +1923,9 @@ static LONG WINAPI crash_filter(EXCEPTION_POINTERS *ep)
     f = CreateFileA(g_crash_path, GENERIC_WRITE, FILE_SHARE_READ, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
     addr_name((uint32_t)(uintptr_t)r->ExceptionAddress, at, sizeof at);
     g_log.line("CRASH: exception 0x%08lx at %s; report: %s", r->ExceptionCode, at, g_crash_path);
+    kit::log("CRASH: exception 0x%08lx at %s; the report is crash.txt in the newest folder in logs", r->ExceptionCode, at);
     if (f == INVALID_HANDLE_VALUE) return EXCEPTION_CONTINUE_SEARCH;
-    crash_line(f, "NBA Live 2001 fixes: crash report (nba2001core %s %s)", NBA2001_VERSION_LINE, NBA2001_BUILD_NAME);
+    crash_line(f, "NBA Live 2001 fixes: crash report (ultnbalive2001_core %s %s)", NBA2001_VERSION_LINE, NBA2001_BUILD_NAME);
     crash_line(f, "exception 0x%08lx at %s, thread %lu", r->ExceptionCode, at, GetCurrentThreadId());
     if (r->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && r->NumberParameters >= 2)
         crash_line(f, "%s address 0x%08lx", r->ExceptionInformation[0] == 1 ? "write to" : r->ExceptionInformation[0] == 8 ? "execution of" : "read of",
@@ -1837,7 +1951,7 @@ static LONG WINAPI crash_filter(EXCEPTION_POINTERS *ep)
         } else crash_line(f, "  +%03x %08lx", i * 4, (unsigned long)sp[i]);
     }
     {
-        static const char *const mods[] = { NULL, "dx7z.dll", "ddraw.dll", "3DSetup.dll", "nba2001core.dll", "thrashlog.dll", "gimex.dll", "d3d11.dll", "dsound.dll", "dinput.dll" };
+        static const char *const mods[] = { NULL, "dx7z.dll", "ddraw.dll", "3DSetup.dll", "ultnbalive2001_core.dll", "ultnbalive2001_thrashlog.dll", "gimex.dll", "d3d11.dll", "dsound.dll", "dinput.dll" };
         crash_line(f, "modules:");
         for (i = 0; i < (int)(sizeof mods / sizeof mods[0]); i++) {
             HMODULE m = GetModuleHandleA(mods[i]);
@@ -1882,29 +1996,59 @@ static void crash_setup(HMODULE exe)
 
 #include "rumble_events.inc"
 
+#include "menu.inc"
+
+/* The exe's start-up arguments ([loader] Args, in front of its own), and its exit code for the log. */
+static char g_command_line[2048];
+static void (WINAPI *o_ExitProcess)(UINT);
+static LPSTR WINAPI h_GetCommandLineA(void) { return g_command_line; }
+static void WINAPI h_ExitProcess(UINT code)
+{
+    g_log.line("game closed, exit code 0x%08x", code);
+    kit::log("game closed, exit code 0x%08x", code);
+    o_ExitProcess(code);
+}
+static void process_setup(HMODULE exe)
+{
+    static IniSection ini;
+    char args[256];
+    const char *own = GetCommandLineA(), *c = own;
+    ini.init(g_exe_dir, "loader");
+    ini.get_text("Args", "", args, sizeof args);
+    if (*c == '"') { c++; while (*c && *c != '"') c++; if (*c) c++; }
+    else while (*c && *c != ' ' && *c != '\t') c++;
+    _snprintf(g_command_line, sizeof g_command_line, "%.*s%s%s%s", (int)(c - own), own, args[0] ? " " : "", args, c);
+    g_command_line[sizeof g_command_line - 1] = 0;
+    if (args[0]) g_log.line("start-up arguments: %s", ImportTable(exe).hook("KERNEL32.dll", "GetCommandLineA", (void *)h_GetCommandLineA) ? g_command_line : "the exe does not ask for them");
+    o_ExitProcess = ExitProcess;
+    ImportTable(exe).hook("KERNEL32.dll", "ExitProcess", (void *)h_ExitProcess);
+}
+
 static void start(void)
 {
     HMODULE exe = GetModuleHandleA(NULL), setup;
-    char path[MAX_PATH], hex[65], ev[64], *s;
+    char path[MAX_PATH], hex[65], *s;
     DWORD size = 0;
     exe::Kind kind;
     g_time.init();
-    g_log.init(&g_time, 2400);
     GetModuleFileNameA(NULL, g_exe_dir, sizeof g_exe_dir);
     _snprintf(path, sizeof path, "%s", g_exe_dir);
     s = strrchr(g_exe_dir, '\\');
     if (s) s[1] = 0;
+    g_test_pc = kit_test_pc(g_exe_dir);
+    g_log.init(&g_time, 2400, g_test_pc ? NULL : core_redact);
     g_settings.init(g_exe_dir, "core");
     if (g_settings.get_int("Log", NBA2001_LOG_DEFAULT)) {
         char lp[MAX_PATH];
         nba2001_log_path(g_exe_dir, "core.log", lp, sizeof lp);
         g_log.open(lp);
     }
-    g_log.line("nba2001core %s %s, game folder %s", NBA2001_VERSION_LINE, NBA2001_BUILD_NAME, g_exe_dir);
+    g_log.line("ultnbalive2001_core %s %s, game folder %s", NBA2001_VERSION_LINE, NBA2001_BUILD_NAME, g_exe_dir);
     kind = exe::identify(path, &size, hex);
     g_log.line("exe: %s, %lu bytes, SHA-256 %s: %s", path, size, kind ? hex : "-",
         kind == exe::Nlsc ? "the NLSC Windows 10 Fix exe (reference)" : "NOT the reference exe: general answers only");
     crash_setup(exe);
+    process_setup(exe);
     registry_setup(exe);
     if (kind == exe::Nlsc) fixes_setup(exe);
     clock_setup(exe, kind == exe::Nlsc);
@@ -1923,14 +2067,68 @@ static void start(void)
     g_reference_exe = kind == exe::Nlsc;
     if (kind == exe::Nlsc) sound_install(exe);
     if (kind == exe::Nlsc) rumble_hooks();
-    _snprintf(ev, sizeof ev, "NBA2001CORE_READY_%lu", GetCurrentProcessId());
-    Handle ready(OpenEventA(EVENT_MODIFY_STATE, FALSE, ev));   /* the launcher waits for this */
-    if (ready.ok()) SetEvent(ready);
-    g_log.line("core ready%s", ready.ok() ? "" : " (no launcher waiting)");
+    if (kind == exe::Nlsc) menu_setup();
+    g_log.line("core ready%s", kit_safe_start() ? "; SAFE START: every enhancement at its original value for this run" : "");
+}
+
+/* ---- once the core has loaded: the loader calls this, outside the loader lock, before any of the game's code ---- */
+static void on_front(bool front);
+static bool g_after_load_done;
+
+/* standard 3: the game window is not blown up and blurred by Windows' display scaling */
+static void dpi_aware(void)
+{
+    HMODULE u = GetModuleHandleA("user32.dll");
+    typedef BOOL (WINAPI *ctx_t)(HANDLE);
+    typedef BOOL (WINAPI *old_t)(void);
+    ctx_t ctx = u ? (ctx_t)(void *)GetProcAddress(u, "SetProcessDpiAwarenessContext") : NULL;
+    old_t old = u ? (old_t)(void *)GetProcAddress(u, "SetProcessDPIAware") : NULL;
+    if (ctx && ctx((HANDLE)(intptr_t)-4)) g_log.line("display scaling: the game is per-monitor DPI aware (v2)");
+    else if (old && old()) g_log.line("display scaling: the game is DPI aware (system)");
+    else g_log.line("display scaling: could not make the game DPI aware (error %lu)", GetLastError());
+}
+
+static void after_load(void)
+{
+    std::wstring dir = kit_dir(g_exe_dir), err;
+    if (g_after_load_done) return;
+    g_after_load_done = true;
+    dpi_aware();
+    /* standard 10: logs\ultnbalive2001.log in every build, with the Windows version, graphics card and driver */
+    kit::log_open(dir, L"ultnbalive2001", NBA2001_VERSION_LINE NBA2001_DEBUG_WORD);
+    kit::log_system();
+    kit::log("exe: %s", g_reference_exe ? "the NLSC Windows 10 Fix nbawin.exe" : "NOT the reference exe: general fixes only");
+    if (kit_safe_start()) kit::log("safe start (Shift held): every enhancement at its original value for this run");
+    /* standard 40: the player's saves and settings, once for each version, before this version's code touches them */
+    static const wchar_t *const keep[] = { L"saves\\", L"db\\curdb\\", L"db\\workdb\\", L"db\\profiles\\", L"configs\\",
+        L"cscripts\\current.cfg", L"cscripts\\camera.cfg", L"cscripts\\details.cfg", L"built\\settings.dat",
+        L"ultnbalive2001.ini", L"nba2001fix.ini" };
+    if (kit::backup_saves(dir, kit_wide(NBA2001_VERSION), std::vector<std::wstring>(keep, keep + sizeof keep / sizeof keep[0]), err))
+        g_log.line("saves: backed up for %s (or before)", NBA2001_VERSION);
+    else { g_log.line("saves: the backup could NOT be made (a file could not be copied)"); kit::log("saves: the backup could not be made"); }
+    /* standards 6 and 39: the screen kept awake while the game is in front; told when it goes to the back. The Windows
+       key is ours already (BlockWinKey). */
+    kit::Guard guard;
+    guard.keep_awake = true; guard.block_windows_key = false; guard.front_changed = on_front;
+    g_log.line("guard: %s (screen kept awake while in front; pause and mute when away: PauseWhenAway=%d)",
+               kit::guard_start(guard) ? "on" : "FAILED", g_settings.get_int("PauseWhenAway", 1));
+}
+
+/* the game goes to the back (front = false) or returns, on the kit's thread. The game itself already waits in its
+   renderer while it is not the active program (0x5D2D28), menus and matches alike; with PauseWhenAway=1 it is quiet
+   too. 0 = as the original: the picture waits, the sound plays on. */
+static void on_front(bool front)
+{
+    bool quiet = !front && g_settings.get_int("PauseWhenAway", 1) != 0;
+    g_sound.mute(quiet);
+    g_log.line("guard: the game is %s%s", front ? "in front again" : "in the background", quiet ? ", quiet" : "");
 }
 
 }  /* namespace core */
 }  /* namespace nba2001 */
+
+/* called by our loader (dinput.dll) as soon as LoadLibrary has returned */
+extern "C" void __cdecl ultnbalive2001_core_after_load(void) { nba2001::core::after_load(); }
 
 extern "C" BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
 {

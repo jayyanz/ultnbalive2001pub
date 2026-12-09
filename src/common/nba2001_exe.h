@@ -1,6 +1,6 @@
 /*
  * The nbawin.exe files we know, by size and SHA-256 (project doc nba2001-reference-exe.md).
- * Shared by the installer, the launcher and the core. Only hashes and sizes: never EA bytes.
+ * Shared by the installer, the loader and the core. Only hashes and sizes: never EA bytes.
  */
 #ifndef NBA2001_EXE_H
 #define NBA2001_EXE_H

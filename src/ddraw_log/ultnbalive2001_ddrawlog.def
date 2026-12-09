@@ -1,4 +1,4 @@
-LIBRARY ddrawlog.dll
+LIBRARY ultnbalive2001_ddrawlog.dll
 EXPORTS
     DirectDrawCreate=DL_DirectDrawCreate@12
     DirectDrawCreateEx=DL_DirectDrawCreateEx@16

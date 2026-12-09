@@ -1,5 +1,5 @@
 /*
- * NBALive2001Setup.exe: full portable install of NBA Live 2001 from the user's own disc.
+ * ultnbalive2001-<version>-setup.exe: full portable install of NBA Live 2001 from the user's own disc.
  *
  * What it does (project doc nba2001-install-and-registry.md, section 4):
  *  1. Checks the source is the NBA Live 2001 PC disc (a drive, a mounted ISO or a copied
@@ -14,9 +14,10 @@
  *  3. Makes the folders that are empty on the disc (media, saves, db and stat folders).
  *  4. Copies the user's NLSC "Windows 10 fix" nbawin.exe, checked by size and SHA-256.
  *     The retail SafeDisc exe and the cracked copy are refused with an explanation.
- *  5. Writes our own fix files, which it carries after its last byte (tools/pack_payload.py: the launcher,
- *     the core, the wrapper, nba2001fix.ini.default, SDL3 and the licences), each checked by SHA-256. The
- *     player's nba2001fix.ini is never written (the launcher makes it from the default on its first start).
+ *  5. Writes our own fix files, which it carries after its last byte (tools/pack_payload.py: the loader
+ *     dinput.dll, the core, the wrapper, ultnbalive2001.ini.default, SDL3 and the licences), each checked by SHA-256.
+ *     The player's ultnbalive2001.ini is never written (the loader makes it from the default on the first start).
+ *     Files of earlier versions (NBALive2001.exe, nba2001core.dll, nba2001fix.ini) are left where they are.
  *  6. Writes no registry, installs no DirectX, runs no 3DSetup, makes no shortcuts.
  *  Log: <install folder>\logs\install.log.
  *
@@ -358,6 +359,15 @@ public:
         log_.line("target %s", target);
         log_.line("exe    %s", exe);
 
+        {   /* standard 40: an install that is there already: the player's saves and settings first, as the kit does it */
+            char was[MAX_PATH];
+            path_join(was, sizeof was, target, "nbawin.exe");
+            if (is_file(was) && !backup_saves()) {
+                say("Your saves could not be backed up, so nothing was changed.\n\nSee logs\\install.log in the install folder.");
+                return kCopyFailed;
+            }
+        }
+
         status("Checking the disc...");
         from_image_ = is_file(source);
         if (from_image_) {
@@ -432,7 +442,7 @@ public:
             int n = write_fix_files();
             if (n < 0) { say("Could not write the fix files.\n\nSee logs\\install.log in the install folder."); return kCopyFailed; }
             log_.line("install complete");
-            if (n) say("NBA Live 2001 is installed in:\n%s\n\nStart the game with NBALive2001.exe in that folder.\n"
+            if (n) say("NBA Live 2001 is installed in:\n%s\n\nStart the game with nbawin.exe in that folder.\n"
                        "Nothing was written to the registry.", target);
             else say("NBA Live 2001 is installed in:\n%s\n\nNothing was written to the registry.", target);
         }
@@ -440,6 +450,55 @@ public:
     }
 
 private:
+    /* <target>\backup\<date> before <version>\: the same files as the core's backup (ulttemplate src/kit/saves.cpp, which needs
+       Windows 10; this keeps to the installer's Windows 98 functions). Nothing is ever deleted. */
+    int backup_copy(const char *from, const char *to, const char *pattern, bool deep)
+    {
+        char find[MAX_PATH], a[MAX_PATH], b[MAX_PATH];
+        WIN32_FIND_DATAA fd;
+        int n = 0;
+        path_join(find, sizeof find, from, pattern);
+        HANDLE h = FindFirstFileA(find, &fd);
+        if (h == INVALID_HANDLE_VALUE) return 0;
+        do {
+            if (!strcmp(fd.cFileName, ".") || !strcmp(fd.cFileName, "..")) continue;
+            path_join(a, sizeof a, from, fd.cFileName); path_join(b, sizeof b, to, fd.cFileName);
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+                if (deep) { int k = backup_copy(a, b, "*", true); if (k < 0) { n = -1; break; } n += k; }
+                continue;
+            }
+            if (!make_dirs(to) || !CopyFileA(a, b, FALSE)) { log_.line("backup: could not copy %s (error %lu)", a, GetLastError()); n = -1; break; }
+            n++;
+        } while (FindNextFileA(h, &fd));
+        FindClose(h);
+        return n;
+    }
+    bool backup_saves()
+    {
+        static const struct { const char *dir, *pattern; bool deep; } keep[] = {
+            { "saves", "*", true }, { "db\\curdb", "*", true }, { "db\\workdb", "*", true }, { "db\\profiles", "*", true },
+            { "configs", "*", true }, { "cscripts", "current.cfg", false }, { "cscripts", "camera.cfg", false },
+            { "cscripts", "details.cfg", false }, { "built", "settings.dat", false }, { "", "ultnbalive2001.ini", false },
+            { "", "nba2001fix.ini", false } };
+        char base[MAX_PATH], to[MAX_PATH], from[MAX_PATH], dest[MAX_PATH], name[64];
+        SYSTEMTIME t;
+        int n = 0;
+        GetLocalTime(&t);
+        _snprintf(name, sizeof name, "%04d-%02d-%02d %02d-%02d-%02d before %s", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond, NBA2001_VERSION);
+        path_join(base, sizeof base, target, "backup");
+        path_join(to, sizeof to, base, name);
+        status("Backing up your saves...");
+        for (const auto &k : keep) {
+            int got;
+            if (k.dir[0]) { path_join(from, sizeof from, target, k.dir); path_join(dest, sizeof dest, to, k.dir); }
+            else { _snprintf(from, sizeof from, "%s", target); _snprintf(dest, sizeof dest, "%s", to); }
+            if ((got = backup_copy(from, dest, k.pattern, k.deep)) < 0) return false;
+            n += got;
+        }
+        log_.line("backup: %d files to backup\\%s", n, name);
+        return true;
+    }
+
     /* The fix files the installer carries (tools/pack_payload.py), written into the target: how many, 0 when
        this installer carries none, -1 on a failure (logged). Read from the installer's own file with the
        functions it already imports, so its import table does not grow. */

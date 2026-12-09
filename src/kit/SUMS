@@ -1,0 +1,9 @@
+a3db5c13ff90a36963278c6a39e4ee3c22e2a436  src/kit/VERSION
+029ce5913df5752002eed51bcdd03622d3cea0ed  src/kit/guard.cpp
+a60c71ab4d47ddd4052b1b2aa2c534776d33aff5  src/kit/kit.h
+168d5967bc1238a4eb9e59804a3a1aba08c4dfd1  src/kit/log.cpp
+c53ced1c67dcb20c8c16dadd4d0587024bf11395  src/kit/overlay.cpp
+ee38aae26a6fffdb7c7e23c7068f3b97e50bd1fe  src/kit/saves.cpp
+acb3adbbd13f1ce8a268fa9964bc64f1cfb27520  src/kit/settings.cpp
+48c58661c11fc186095eb8591fd03b5a1b36c6fe  tests/kit/kit_test.cpp
+69a9bf7fddc106c87ec18781956213b0c803dabe  tests/kit_test.sh

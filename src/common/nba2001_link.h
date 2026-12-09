@@ -17,10 +17,14 @@ struct CoreLink {
     volatile LONG max_fps;                             /* the wrapper's frame rate limit in force, 0 = none (the wrapper sets it) */
     volatile LONG shift_x;                             /* game pixels to move what is drawn now to the right (the core sets it: overlays of a wide match) */
     void (__cdecl *ddraw_text)(const char *key, const char *def, char *out, int cap);   /* a text setting of [ddraw], read by the core (the wrapper keeps its import table as it was) */
-    volatile LONG crt_want;                            /* the CRT filter asked for while the game runs (pad button): -1 as the ini says, 0 off, 1 auto */
-    volatile LONG crt_now;                             /* the CRT mode the wrapper is using (0 off, 1 auto, 2 sharp, 3 soft) */
+    volatile LONG crt_want;                            /* the CRT filter asked for while the game runs (pad button): -1 as the ini says, 0 off, 1 standard, 2 sharp, 3 soft */
+    volatile LONG crt_now;                             /* the CRT mode the wrapper is using (0 off, 1 standard, 2 sharp, 3 soft) */
     volatile LONG overlays;                            /* 1 while the game draws its match overlays: the 3D of this frame is finished (the core sets it) */
     volatile LONG screen_w, screen_h;                  /* the screen the picture fills, 0 until the wrapper's display exists or in a window (the wrapper sets them) */
+    volatile LONG settings_count;                      /* goes up when the in-game menu has saved settings: the wrapper reads its own again (the core sets it) */
+    volatile LONG match_view;                          /* 1 from when the game turns to the match's display (its loading screen still up), 0 for the menus' (the core sets it) */
+    volatile LONG match_runs;                          /* 1 once the match itself has run since then (the core sets it) */
+    void (__cdecl *closed)(void);                      /* the game's window was closed (the wrapper calls it, on the window's thread) */
 };
 
 /* the width of a wide game display of h lines on a screen of sw x sh (0 = the screen is not wider than 4:3) */

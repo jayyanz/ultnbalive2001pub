@@ -1,10 +1,11 @@
-; NBA Live 2001 fixes: settings. The launcher copies this file to nba2001fix.ini on the first start;
-; your nba2001fix.ini is never replaced by an update.
+; NBA Live 2001 fixes: settings. ultnbalive2001.ini is made from ultnbalive2001.ini.default on the first start;
+; your ultnbalive2001.ini is never replaced by an update.
+; Hold Shift as the game starts for a safe start: that run only, the game as it shipped, in a window (your file is not
+; changed). Logs: logs\ultnbalive2001.log in every build (no names or folder paths in it); logs\<session>\ for the rest.
 
-[launcher]
-; Exe=nbawin.exe
-; Args=
-; Log=0
+[loader]
+; Args=            start-up arguments for the game, for example -window
+; Log=0            logs\<session>\loader.log (Debug build: on)
 
 [core]
 ; Log=0            logs\<session>\core.log (Debug build: on)
@@ -33,6 +34,14 @@
 ; BlockWinKey=1     the Windows keys do nothing while the game is in front; 0 = they open the Start menu (needs FocusFix=1)
 ; ControllerFix=1   only game controllers that are plugged in are given to the game (Windows lists old and absent ones too); 0 = original
 ; CrashReport=1     if the game crashes, logs\<session>\crash.txt says where; 0 = off
+; SkipEaMovie=1     0 = the EA Sports movie at the start is played (on by default since 0.4.0)
+; SkipIntroMovie=1  0 = the intro movie is played
+; SkipLegal=1       0 = the legal screen stays five seconds, as the original; with 1 only while the game loads.
+; SkipLogos=1       SkipLogos and SkipTitle the same for the team logos and
+; SkipTitle=1       the title screen
+; SkipQuitQuestion=0   1 = leaving from the main menu does not ask first
+; PauseWhenAway=1   while another program is in front the game is quiet as well as stopped; 0 = as the original (the
+;                  picture waits, the sound plays on)
 
 [sound]
 ; Sdl=1            sound through SDL3 (SDL3.dll in the game folder); 0 = the game's own DirectSound
@@ -51,10 +60,10 @@
 
 [ddraw]
 ; Log=0            logs\<session>\ddraw.log (Debug build: on)
-; FullScreen=1     1 = borderless window over the desktop; 0 = a window of the game's size (the size set in the game's
+; FullScreen=1     1 = borderless window over the desktop (Alt+Enter switches); 0 = a window of the game's size (the size set in the game's
 ;                  resolution menu, wide in a match with Widescreen=1), in the middle of the screen, moved by its title bar
 ; CompressedTextures=1   1 = the game's compressed (DXT) textures go to the graphics card as they are; 0 = not offered
-; ScreenshotKey=1  Page Down saves the picture to screenshots\ in the game folder (BMP); 0 = off
+; ScreenshotKey=1  Page Down saves the picture to screenshots\ in the game folder (PNG); 0 = off
 ; FpsKey=1         Ctrl+F11 shows or hides the frames-per-second number; 0 = off
 ; ShowFps=0        1 = the number is shown from the start
 ; MaxFps=60        frames a second at most, as the original waited for the display; 0 = no limit
@@ -65,9 +74,14 @@
 ; Msaa=4           smoother edges in the 3D: 2, 4 or 8 samples a pixel; 0 = off (for a slower PC)
 ; RenderScale=100  the 3D drawn at this many per cent of its size and scaled to the picture (50 to 400); above 100 is
 ;                  smoother and slower
-; CRT=off          the picture shown as the game's own 480 lines on a simulated CRT (the sharp high-resolution 3D is given
-;                  up while it is on): auto (picked by screen height: the VGA look at exactly two lines a game line on
-;                  1080 lines, crt-hyllian on taller screens), sharp, soft. Shaders from DOSBox Staging (MIT licence)
+; CRT=off          the picture shown as the lines of a simulated CRT (the sharp high-resolution 3D is given up while it is on):
+;                  standard (auto until 0.3.0), sharp, soft. The right stick button of a pad switches it off and on, and saves it
+;                  here. Shaders from DOSBox Staging (MIT licence)
+; CRTResolution=sd   the kind of CRT: ld = a TV with 240 lines (PS1; matches only, the menus are drawn as sd), sd = 480 (PS2),
+;                  hd = 720, fullhd = 1080 (HD tubes, good computer monitors). The lines are fitted to the screen so that
+;                  all are equally thick: 1080 rows show ld as 270 and sd as 540. With Scaling=integer the count is exact,
+;                  with black around the picture where needed. hd needs a screen of 1440 rows for its lines and fullhd one of
+;                  about 1900; below that only the mask shows
 ; Scaling=standard  how the menus and other 2D art (the score in a match) are enlarged:
 ;                   standard = smoothly (as 0.2.0); sharp = every pixel of the art a sharp block, only its rim smoothed;
 ;                   integer = as sharp, and the picture is the largest whole multiple of 480 lines that fits the screen
@@ -78,5 +92,5 @@
 ; Fxaa=0           1 = edges in the 3D of a match smoothed after drawing (cheaper than Msaa; the score and menus are not touched)
 ; Sharpen=0        1 to 100 = the 3D of a match sharpened (contrast-adaptive, after AMD FidelityFX CAS)
 ; Deband=0         1 = fine noise on the 3D of a match that breaks up the bands of the game's 16-bit textures and fog
-; CallLog=0        Debug build: 1 = every DirectX 7 call of the game's renderer is logged by ddrawlog.dll
+; CallLog=0        Debug build: 1 = every DirectX 7 call of the game's renderer is logged by ultnbalive2001_ddrawlog.dll
 ;                  to logs\ddraw_log.txt (large and slow; for fault finding)
