@@ -2,6 +2,9 @@
 ; your ultnbalive2001.ini is never replaced by an update.
 ; Hold Shift as the game starts for a safe start: that run only, the game as it shipped, in a window (your file is not
 ; changed). Logs: logs\ultnbalive2001.log in every build (no names or folder paths in it); logs\<session>\ for the rest.
+; Presets (Enhancements, Start and Exit) are not a setting here: Original writes every setting below at its original
+; value, Enhanced the values shown after "=" in this file; Display ([ddraw] FullScreen), the sound buffer and the
+; Windows key are left as they are.
 
 [loader]
 ; Args=            start-up arguments for the game, for example -window
@@ -56,6 +59,8 @@
 ;                  automatic replay or a cut scene; 0 = off
 ; Rumble=1         the pad of the player involved rumbles on dunks, rim hangs, blocks, knocks and falls; 0 = off
 ; RumbleStrength=100   how strong, in per cent (up to 200)
+; ControllerDb=1   the community controller database (gamecontrollerdb.txt, SDL_GameControllerDB) maps pads SDL does
+;                  not know by itself; 0 = SDL's own mappings only (as 0.4.0). Takes effect at the next start
 ; TestPad=         Debug build: a file that drives an SDL virtual pad, for the test harness
 
 [ddraw]
@@ -63,6 +68,16 @@
 ; FullScreen=1     1 = borderless window over the desktop (Alt+Enter switches); 0 = a window of the game's size (the size set in the game's
 ;                  resolution menu, wide in a match with Widescreen=1), in the middle of the screen, moved by its title bar
 ; CompressedTextures=1   1 = the game's compressed (DXT) textures go to the graphics card as they are; 0 = not offered
+; VSync=0         0 = each frame shown at once, paced by MaxFps (as 0.4.0); 1 = with the screen's refresh;
+;                  2 = adaptive: with the refresh, but at once when a frame comes too late for it
+; VariableRefresh=1   the flip model with tearing allowed, so a G-Sync or FreeSync screen follows the game's frames in
+;                  a borderless window; 0 = the swap chain of 0.4.0. Takes effect at the next start
+; Look16=off      the 16-bit colour of a 3dfx Voodoo: v1 = cut to 5, 6 and 5 bits with its ordered dither (Voodoo 1);
+;                  v2 and v3 add the output filter that blurred the dither away (4x1 on a Voodoo 2, 2x2 on a Voodoo 3);
+;                  off = our 32-bit colour. The dither is in steps of the game's own pixels at any resolution
+; HudScale=100     the match overlays (score, clocks, stat boxes) larger or smaller, in per cent (50 to 200; the
+;                  Enhancements screen offers 75 to 200); each grows from its side of the screen. Player names and
+;                  markers keep their size. 100 = as the game draws them. Where they sit is [core] WideOverlays
 ; ScreenshotKey=1  Page Down saves the picture to screenshots\ in the game folder (PNG); 0 = off
 ; FpsKey=1         Ctrl+F11 shows or hides the frames-per-second number; 0 = off
 ; ShowFps=0        1 = the number is shown from the start

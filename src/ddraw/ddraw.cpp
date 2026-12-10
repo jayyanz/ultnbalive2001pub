@@ -39,6 +39,7 @@
 #include <d3d.h>
 #define D3DCOLORVALUE_DEFINED      /* d3d.h has it already */
 #include <d3d11.h>
+#include <dxgi1_5.h>
 #include "nba2001_build.h"
 #include "nba2001_types.h"
 #include "nba2001_runtime.h"

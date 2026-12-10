@@ -45,7 +45,7 @@ mj.dat
 *.[jJ][pP][eE][gG]
 *.[gG][iI][fF]
 # the README's screenshots (exception chosen by the project owner, 6 Dec 2026)
-!docs/screenshots/*.jpg
+!media/screenshots/*.jpg
 *.[tT][gG][aA]
 glide_frame_*
 
@@ -59,7 +59,7 @@ crash/
 nbatemp/
 nba2001data/
 screenshots/
-!docs/screenshots/
+!media/screenshots/
 
 # ---- Built output (releases go to GitHub Releases)
 dist/

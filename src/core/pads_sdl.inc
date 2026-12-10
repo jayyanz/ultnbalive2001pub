@@ -98,6 +98,20 @@ public:
         if (!g_sdl.load(g_exe_dir) || !g_sdl.load_pads()) { g_log.line("pads: no SDL3, DirectInput's own joysticks"); return false; }
         g_sdl.SetHint("SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS", "1");
         if (!g_sdl.InitSubSystem(kSdlInitGamepad)) { g_log.line("pads: SDL's game pad part did not start: %s", g_sdl.GetError()); return false; }
+        /* Standard 14: the community controller database (SDL_GameControllerDB, pinned, zlib licence), shipped beside
+           SDL3.dll, so pads SDL does not know by itself are mapped. [pads] ControllerDb=0: SDL's own mappings only (as
+           0.4.0). A pad in neither still works as before: as a plain joystick, through SDL's own guesses. */
+        if (g_pads_ini.get_int("ControllerDb", 1)) {
+            char db[MAX_PATH];
+            _snprintf(db, sizeof db, "%sgamecontrollerdb.txt", g_exe_dir); db[sizeof db - 1] = 0;
+            if (!g_sdl.AddGamepadMappingsFromFile) g_log.line("pads: this SDL3 cannot add mappings; gamecontrollerdb.txt not read");
+            else if (GetFileAttributesA(db) == INVALID_FILE_ATTRIBUTES) g_log.line("pads: no gamecontrollerdb.txt in the game folder; SDL's own mappings only");
+            else {
+                int n = g_sdl.AddGamepadMappingsFromFile(db);
+                if (n < 0) g_log.line("pads: gamecontrollerdb.txt could not be read: %s", g_sdl.GetError());
+                else g_log.line("pads: gamecontrollerdb.txt: %d mappings added (the community controller database)", n);
+            }
+        } else g_log.line("pads: ControllerDb=0, SDL's own mappings only");
         dead_ = g_pads_ini.get_int("DeadZone", 0) * 32768 / 100;
         extras_ = g_pads_ini.get_int("Extras", 1);
         held_ = 0xFFFFFFFFu;                                /* a button counts once it has been let go */

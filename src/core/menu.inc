@@ -32,6 +32,9 @@ static const MenuOption kMenu[] = {
     { 0, "ddraw", "FullScreen", "1", "Display", kLive, 0, { { "1", "Full Screen" }, { "0", "Window" } } },
     { 0, "core", "Widescreen", "1", "Widescreen Matches", kRestart, 0, MENU_ONOFF },
     { 0, "core", "WideOverlays", "screen", "Widescreen Score and Clocks", kLive, 0, { { "screen", "Screen Edges" }, { "4:3", "Original 4:3 Area" } } },
+    { 0, "ddraw", "HudScale", "100", "Score and Clock Size", kLive, 0, { { "75", "75%" }, { "100", "100% (Original)" }, { "125", "125%" }, { "150", "150%" }, { "175", "175%" }, { "200", "200%" } } },
+    { 0, "ddraw", "VSync", "0", "VSync", kLive, 0, { { "0", "Off (Original)" }, { "1", "On" }, { "2", "Adaptive" } } },
+    { 0, "ddraw", "VariableRefresh", "1", "Variable Refresh", kRestart, 0, MENU_ONOFF },
     { 0, "ddraw", "Scaling", "standard", "Menu and 2D Scaling", kLive, 0, { { "standard", "Standard" }, { "sharp", "Sharp" }, { "integer", "Integer" } } },
     { 0, "ddraw", "CRT", "off", "CRT Filter", kLive, 0, { { "off", "Off" }, { "standard", "Standard" }, { "sharp", "Sharp" }, { "soft", "Soft" } } },
     { 0, "ddraw", "CRTResolution", "sd", "CRT Resolution", kLive, 0, { { "ld", "Low Definition" }, { "sd", "Standard Definition" }, { "hd", "High Definition" }, { "fullhd", "Full HD" } } },
@@ -49,10 +52,12 @@ static const MenuOption kMenu[] = {
     { 1, "ddraw", "Fxaa", "0", "Edge Smoothing (FXAA)", kLive, 0, MENU_ONOFF },
     { 1, "ddraw", "Deband", "0", "Debanding", kLive, 0, MENU_ONOFF },
     { 1, "ddraw", "Sharpen", "0", "Sharpening", kLive, 5, {} },
+    { 1, "ddraw", "Look16", "off", "16-Bit Look", kLive, 0, { { "off", "Off (32-Bit)" }, { "v1", "Voodoo 1: Dither" }, { "v2", "Voodoo 2: 4x1 Filter" }, { "v3", "Voodoo 3: 2x2 Filter" } } },
     { 2, "pads", "Rumble", "1", "Rumble", kLive, 0, MENU_ONOFF },
     { 2, "pads", "DeadZone", "0", "Extra Stick Dead Zone", kLive, 0, { { "0", "None" }, { "5", "5%" }, { "10", "10%" }, { "15", "15%" }, { "20", "20%" }, { "25", "25%" } } },
     { 2, "pads", "Extras", "1", "Pad Skips Movies and Replays", kLive, 0, MENU_ONOFF },
     { 2, "pads", "RumbleStrength", "100", "Rumble Strength", kLive, 10, {} },
+    { 2, "pads", "ControllerDb", "1", "Controller Database", kRestart, 0, MENU_ONOFF },
     { 2, "sound", "LatencyMs", "40", "Sound Buffer", kRestart, 0, { { "20", "20 ms" }, { "40", "40 ms" }, { "60", "60 ms" }, { "80", "80 ms" }, { "120", "120 ms" } } },
     { 2, "core", "BlockWinKey", "1", "Block Windows Key", kRestart, 0, MENU_ONOFF },
     { 2, "core", "PauseWhenAway", "1", "Pause When in Background", kLive, 0, MENU_ONOFF },
@@ -62,6 +67,7 @@ static const MenuOption kMenu[] = {
     { 3, "core", "SkipLogos", "1", "Shorten Team Logos Screen", kNextStart, 0, MENU_ONOFF },
     { 3, "core", "SkipTitle", "1", "Shorten Title Screen", kNextStart, 0, MENU_ONOFF },
     { 3, "core", "SkipQuitQuestion", "0", "Quit Without Asking", kNextStart, 0, MENU_ONOFF },
+    { 3, "", "Preset", "", "Settings Preset", kLive, 0, { { "custom", "Custom" }, { "original", "Original" }, { "enhanced", "Enhanced" } } },
 };
 constexpr int kMenuN = (int)(sizeof kMenu / sizeof kMenu[0]);
 constexpr int kScreenId = 0x37, kScreenSlots = 71, kMenuChoices = 8;
@@ -99,8 +105,42 @@ static bool ini_save(const char *section, const char *key, const char *value)   
     return ok;
 }
 
+/* Standard 38, presets. Original = every setting as the game was before these fixes changed it (the "original" value
+   each setting has); Enhanced = the values we ship (the defaults). Settings the presets leave alone: where the game
+   shows its picture (Display), the sound buffer and the Windows key, which are about the PC, not the game. */
+static const struct { const char *key, *orig; } kMenuOrig[] = {
+    { "Widescreen", "0" }, { "WideOverlays", "4:3" }, { "HudScale", "100" }, { "VSync", "0" }, { "VariableRefresh", "0" },
+    { "Scaling", "standard" }, { "CRT", "off" }, { "CRTResolution", "sd" }, { "MaxFps", "60" }, { "StepLock", "0" }, { "ShowFps", "0" },
+    { "RenderScale", "100" }, { "Msaa", "0" }, { "Anisotropy", "0" }, { "Trilinear", "0" }, { "MipMaps", "1" }, { "DepthBits", "16" },
+    { "DistanceDetail", "original" }, { "FullResHeld", "0" }, { "Fxaa", "0" }, { "Deband", "0" }, { "Sharpen", "0" }, { "Look16", "off" },
+    { "Rumble", "0" }, { "DeadZone", "0" }, { "Extras", "0" }, { "RumbleStrength", "100" }, { "ControllerDb", "0" }, { "PauseWhenAway", "0" },
+    { "SkipEaMovie", "0" }, { "SkipIntroMovie", "0" }, { "SkipLegal", "0" }, { "SkipLogos", "0" }, { "SkipTitle", "0" }, { "SkipQuitQuestion", "0" },
+};
+static const char *menu_orig(const MenuOption &o)              /* NULL: the presets leave it alone */
+{
+    for (const auto &m : kMenuOrig) if (!strcmp(m.key, o.key)) return m.orig;
+    return NULL;
+}
+static bool menu_is_preset(const MenuOption &o) { return !o.section[0]; }
+static void menu_value(const MenuOption &o, char *out, int cap);
+/* which preset the settings now are: "original", "enhanced" or "custom" */
+static const char *menu_preset_now(void)
+{
+    int orig = 1, enh = 1;
+    for (int i = 0; i < kMenuN; i++) {
+        char v[24];
+        const char *ov = menu_orig(kMenu[i]);
+        if (menu_is_preset(kMenu[i]) || !ov) continue;
+        menu_value(kMenu[i], v, sizeof v);
+        if (_stricmp(v, ov)) orig = 0;
+        if (_stricmp(v, kMenu[i].def)) enh = 0;
+    }
+    return orig ? "original" : enh ? "enhanced" : "custom";
+}
+
 static void menu_value(const MenuOption &o, char *out, int cap)
 {
+    if (menu_is_preset(o)) { _snprintf(out, cap, "%s", menu_preset_now()); out[cap - 1] = 0; return; }
     IniSection ini;
     ini.init(g_exe_dir, o.section);
     ini.get_text(o.key, o.def, out, cap);
@@ -119,7 +159,9 @@ struct MenuScreen {                                  /* the game's screen base c
     int title, choices[kMenuN];
     char value[kMenuN][kMenuChoices][24];            /* what each place of a picker stands for */
     char was[kMenuN][24];
+    int seen[kMenuN];                                /* each control's place last frame, for the presets (menu_watch) */
 };
+static MenuScreen *g_menu_open;                      /* the Enhancements screen while it is up */
 static void *g_screen_table[kScreenSlots];
 static int g_menu_from;                              /* the pause menu it was opened from; 0 = the bottom bar: the game knows the way back */
 static int g_menu_focus_page;
@@ -233,6 +275,77 @@ static void menu_show_page(MenuScreen *s, int page)
     }
 }
 
+static int menu_place(MenuScreen *s, int i)            /* a slider's place or a picker's choice now; -1 not offered */
+{
+    if (s->control[i] < 0) return -1;
+    BYTE *c = (BYTE *)menu_control(s, s->control[i]);
+    return *(int *)(c + (kMenu[i].step ? 0xB8 : 0x18C));
+}
+static void menu_put(MenuScreen *s, int i, const char *v)  /* shows v on row i, without keeping it */
+{
+    BYTE *c;
+    int k;
+    if (s->control[i] < 0) return;
+    c = (BYTE *)menu_control(s, s->control[i]);
+    if (kMenu[i].step) {
+        k = (atoi(v) + kMenu[i].step / 2) / kMenu[i].step;
+        k = k < 0 ? 0 : k > 20 ? 20 : k;
+        game_method<void>(c, 0xB4, k);
+        menu_slider_label(s, i, k);
+    } else {
+        for (k = 0; k < s->choices[i] && _stricmp(s->value[i][k], v); k++) {}
+        if (k < s->choices[i]) game_this<void>(0x005B18F0, c, k);
+    }
+}
+/* 10 Dec 2026 (0.4.1 RC1 test 9): choosing Original or Enhanced shows every row it sets at once, and changing
+   a row away from the preset shows Custom, before anything is kept. Once a frame while the screen is up. */
+static void menu_watch(MenuScreen *s)
+{
+    int i, p = -1, moved = -1;
+    for (i = 0; i < kMenuN; i++) {
+        int now = menu_place(s, i);
+        if (now == s->seen[i]) continue;
+        s->seen[i] = now;
+        if (menu_is_preset(kMenu[i])) p = i; else moved = i;
+    }
+    if (p >= 0) {                                                    /* a preset chosen: its values on every row */
+        int k = s->seen[p];
+        const char *v = k >= 0 && k < s->choices[p] ? s->value[p][k] : "";
+        int which = !_stricmp(v, "original") ? 1 : !_stricmp(v, "enhanced") ? 2 : 0;
+        if (which) {
+            s->quiet = 1;
+            for (i = 0; i < kMenuN; i++) if (!menu_is_preset(kMenu[i]) && menu_orig(kMenu[i])) {
+                menu_put(s, i, which == 1 ? menu_orig(kMenu[i]) : kMenu[i].def);
+                s->seen[i] = menu_place(s, i);
+            }
+            s->quiet = 0;
+            g_log.line("menu: preset %s shown", which == 1 ? "Original" : "Enhanced");
+        }
+        return;
+    }
+    if (moved < 0) return;
+    int orig = 1, enh = 1;                                           /* a row changed: which preset the rows now show */
+    for (i = 0; i < kMenuN; i++) {
+        const char *ov = menu_orig(kMenu[i]);
+        char v[24];
+        if (menu_is_preset(kMenu[i]) || !ov) continue;
+        int k = s->seen[i];
+        if (k < 0) menu_value(kMenu[i], v, sizeof v);                /* not offered now: as kept */
+        else if (kMenu[i].step) _snprintf(v, sizeof v, "%d", k * kMenu[i].step);
+        else if (k < s->choices[i]) strcpy(v, s->value[i][k]);
+        else continue;
+        v[sizeof v - 1] = 0;
+        if (kMenu[i].step) { if (atoi(v) != (atoi(ov) + kMenu[i].step / 2) / kMenu[i].step * kMenu[i].step) orig = 0; if (atoi(v) != (atoi(kMenu[i].def) + kMenu[i].step / 2) / kMenu[i].step * kMenu[i].step) enh = 0; }
+        else { if (_stricmp(v, ov)) orig = 0; if (_stricmp(v, kMenu[i].def)) enh = 0; }
+    }
+    for (i = 0; i < kMenuN; i++) if (menu_is_preset(kMenu[i]) && s->control[i] >= 0) {
+        s->quiet = 1;
+        menu_put(s, i, orig ? "original" : enh ? "enhanced" : "custom");
+        s->seen[i] = menu_place(s, i);
+        s->quiet = 0;
+    }
+}
+
 static void menu_fill(MenuScreen *s)
 {
     int i, k;
@@ -275,6 +388,7 @@ static void menu_fill(MenuScreen *s)
         game_this<void>(0x005A4700, c, (void *)0x0076E274);          /* as the Options screen does with its pickers */
         game_this<void>(0x005B18F0, c, now);                         /* select */
     }
+    for (i = 0; i < kMenuN; i++) s->seen[i] = menu_place(s, i);
     s->quiet = 0;
 }
 
@@ -295,11 +409,28 @@ static void settings_apply(void)
 /* keeps what was changed; what to do next: 0 nothing, 1 ask for a restart, 2 say that it could not be saved */
 static int menu_keep(MenuScreen *s)
 {
-    int i, changed = 0, restart = 0, failed = 0;
+    int i, changed = 0, restart = 0, failed = 0, preset = 0;          /* 1 Original, 2 Enhanced: chosen now */
+    for (i = 0; i < kMenuN; i++) if (menu_is_preset(kMenu[i]) && s->control[i] >= 0) {
+        int k = *(int *)((BYTE *)menu_control(s, s->control[i]) + 0x18C);
+        if (k >= 0 && k < s->choices[i] && _stricmp(s->value[i][k], s->was[i]))
+            preset = !_stricmp(s->value[i][k], "original") ? 1 : !_stricmp(s->value[i][k], "enhanced") ? 2 : 0;
+    }
+    if (preset) g_log.line("menu: preset %s chosen", preset == 1 ? "Original" : "Enhanced");
     for (i = 0; i < kMenuN; i++) {
         const MenuOption &o = kMenu[i];
         char v[24];
         BYTE *c;
+        if (menu_is_preset(o)) continue;
+        if (preset && menu_orig(o)) {                                  /* the preset sets it, whatever its picker shows */
+            menu_value(o, s->was[i], sizeof s->was[i]);
+            strcpy(v, preset == 1 ? menu_orig(o) : o.def);
+            if (!_stricmp(v, s->was[i])) continue;
+            if (!ini_save(o.section, o.key, v)) { failed = 1; continue; }
+            strcpy(s->was[i], v);
+            changed = 1;
+            if (o.when == kRestart) restart = 1;
+            continue;
+        }
         if (s->control[i] < 0) continue;
         c = (BYTE *)menu_control(s, s->control[i]);
         if (o.step) {
@@ -323,6 +454,7 @@ static int menu_keep(MenuScreen *s)
 
 static void *__fastcall ms_delete(MenuScreen *s, void *, int how)
 {
+    if (g_menu_open == s) g_menu_open = NULL;
     game_this<void>(0x0051B7C0, s);
     if (how & 1) ((void (__cdecl *)(void *))0x00411BB0)(s);
     return s;
@@ -381,6 +513,7 @@ static void *__cdecl menu_create(void *app)
     s->quiet = 1;
     s->layout = game_this<void *>(0x0051B900, s, "enhanced.l");
     menu_fill(s);
+    g_menu_open = s;
     menu_show_page(s, match_loaded() && g_menu_focus_page == 3 ? 0 : g_menu_focus_page);
     if (match_loaded()) {                            /* nothing on the last page can change during a match */
         BYTE *tab = (BYTE *)menu_control(s, s->first_tab + 3);
@@ -553,6 +686,7 @@ static void __cdecl window_closed(void)
 static void menu_frame(void)
 {
     static DWORD last;
+    if (g_menu_open) menu_watch(g_menu_open);
     struct { DWORD type, v[4]; } ev = { 0x90, { 0, 0, 0, 0 } };      /* the game's own "quit" event */
     if (!g_close_asked || GetTickCount() - last < 500) return;
     last = GetTickCount();

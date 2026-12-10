@@ -12,6 +12,8 @@ which stays on the user's machine and is never committed.
                         plus the earlier pressing's disc-only items (the install log shows they are the same)
   --drop a,b            top-level names to leave out (for example nbawin.exe,logs from an install listing)
   --cap N               file sizes are reduced to (size mod N) + 1 bytes (default 4096) to keep the mock small
+  --real name=path      this disc file is a copy of a real one from the user's machine (dx7z.dll, which the
+                        template installer checks to know the disc); it stays in the test's work folder only
 """
 import json
 import os
@@ -40,7 +42,7 @@ def main(argv):
     if len(argv) < 3:
         sys.exit(__doc__)
     out, entries = argv[1], load(argv[2])
-    cap, drop = 4096, set()
+    cap, drop, real = 4096, set(), {}
     i = 3
     while i < len(argv):
         if argv[i] == "--add":
@@ -49,6 +51,10 @@ def main(argv):
             i += 3 if only else 2
         elif argv[i] == "--drop":
             drop = set(x.lower() for x in argv[i + 1].split(","))
+            i += 2
+        elif argv[i] == "--real":
+            k, v = argv[i + 1].split("=", 1)
+            real[k.lower()] = v
             i += 2
         elif argv[i] == "--cap":
             cap = int(argv[i + 1])
@@ -67,6 +73,11 @@ def main(argv):
         if kind != "file":
             continue
         os.makedirs(os.path.dirname(path), exist_ok=True)
+        if name.lower() in real:
+            with open(real[name.lower()], "rb") as r, open(path, "wb") as f:
+                f.write(r.read())
+            files += 1
+            continue
         n = size % cap + 1
         pat = ("mock:" + name + "\n").encode()
         with open(path, "wb") as f:

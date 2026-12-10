@@ -50,6 +50,14 @@ public:
         g_sdl.GetAudioDeviceFormat(g_sdl.GetAudioStreamDevice(stream_), &dev, &frames);
         g_log.line("sound: SDL3 driver \"%s\", the game's mix %lu Hz, %d channels, %d bits; device %d Hz, %d channels, format 0x%x, %d frames; LatencyMs %d",
                    g_sdl.GetCurrentAudioDriver(), rate_, f->nChannels, f->wBitsPerSample, dev.freq, dev.channels, dev.format, frames, latency_ms_);
+        if (NBA2001_DEBUG && g_sound_ini.get_int("MixDump", 0)) {     /* Debug, spike S6.5 and check 35: the game's mix as raw 16-bit PCM */
+            char path[MAX_PATH], name[48];
+            _snprintf(name, sizeof name, "mix_%lu.raw", rate_);
+            nba2001_log_path(g_exe_dir, name, path, sizeof path);
+            dump_ = CreateFileA(path, GENERIC_WRITE, FILE_SHARE_READ, NULL, CREATE_ALWAYS, 0, NULL);
+            int sec = g_sound_ini.get_int("MixDump", 0); dump_bytes_ = (ULONGLONG)rate_ * frame_bytes_ * (sec > 60 ? sec : 60);   /* MixDump=1: 60 s; more: that many seconds */
+            g_log.line("sound: MixDump to %s%s", name, dump_ == INVALID_HANDLE_VALUE ? " FAILED" : "");
+        }
         return true;
     }
 
@@ -78,6 +86,7 @@ public:
         Lock lock(cs_);
         if (!playing_ || !stream_ || !n) return;        /* before Play the game only clears the buffer */
         g_sdl.PutAudioStreamData(stream_, p, (int)n);
+        if (dump_ != INVALID_HANDLE_VALUE && dump_ && written_ < dump_bytes_) { DWORD w; WriteFile(dump_, p, n, &w, NULL); }
         written_ += n;
         puts_++;
     }
@@ -108,7 +117,7 @@ public:
             g_log.line("sound: closed after %.1f s of sound in %lu pieces; SDL ran dry %lu times", (double)written_ / frame_bytes_ / rate_, puts_, underruns_);
             g_sdl.DestroyAudioStream(stream_);
         }
-        stream_ = NULL; playing_ = false; written_ = 0;
+        stream_ = NULL; playing_ = false; written_ = 0; dev_freq_ = 0;
     }
 
 private:
@@ -116,6 +125,20 @@ private:
     void report()
     {
         double now = g_time.now_ms();
+        /* Standard 32: the stream is on SDL's default playback device, which SDL3 moves to whatever Windows makes the
+           default (a headset plugged in, the speakers chosen, a USB device pulled out), with no restart and no part
+           of ours. What the device is now is logged when it changes, once a second at most. */
+        if (now >= next_device_check_) {
+            SDL_AudioSpec d;
+            int frames = 0;
+            next_device_check_ = now + 1000;
+            memset(&d, 0, sizeof d);
+            if (g_sdl.GetAudioDeviceFormat(g_sdl.GetAudioStreamDevice(stream_), &d, &frames)) {
+                if (dev_freq_ && (d.freq != dev_freq_ || d.channels != dev_channels_ || frames != dev_frames_))
+                    g_log.line("sound: the output device changed: now %d Hz, %d channels, %d frames; SDL moved the game's sound to it", d.freq, d.channels, frames);
+                dev_freq_ = d.freq; dev_channels_ = d.channels; dev_frames_ = frames;
+            }
+        }
         if (!next_report_) next_report_ = now + 10000;
         if (now < next_report_) return;
         next_report_ = now + 60000;
@@ -130,9 +153,11 @@ private:
     DWORD frame_bytes_, rate_, ring_bytes_, extra_bytes_, max_queued_;
     int latency_ms_;
     bool muted_;
-    ULONGLONG written_;
+    ULONGLONG written_, dump_bytes_;
+    HANDLE dump_;
     unsigned long puts_, underruns_;
-    double next_report_;
+    double next_report_, next_device_check_;
+    int dev_freq_, dev_channels_, dev_frames_;
 };
 SdlSound g_sound;
 
@@ -278,6 +303,23 @@ static void sound_install(HMODULE exe)
     if (!g_sound_ini.get_int("Sdl", 1)) { g_log.line("sound: Sdl=0, the game's own DirectSound"); return; }
     if (!g_sdl.load(g_exe_dir)) { g_log.line("sound: no SDL3, the game's own DirectSound"); return; }
     g_sound.init();
+    {   /* Spike S6.5 (Debug only for now): the rate the game mixes at, 24000 in the original (0x48B5E7,
+           mov word [esp+0x32], 0x5DC0). The library takes 11025 to 48000; every voice is resampled in its mixer, and
+           its 100 Hz tick counts rate/100 frames, so timing follows. */
+        static const BYTE was[7] = { 0x66, 0xC7, 0x44, 0x24, 0x32, 0xC0, 0x5D };
+        int rate = NBA2001_DEBUG ? g_sound_ini.get_int("MixRate", 24000) : 24000;
+        DWORD old;
+        if (rate != 24000 && rate >= 11025 && rate <= 48000) {
+            if (memcmp((void *)0x0048B5E7, was, 7) || !VirtualProtect((void *)0x0048B5E7, 7, PAGE_EXECUTE_READWRITE, &old))
+                g_log.line("sound: MixRate %d: the code at 0x0048B5E7 is not what was expected, left at 24000", rate);
+            else {
+                *(WORD *)0x0048B5EC = (WORD)rate;
+                VirtualProtect((void *)0x0048B5E7, 7, old, &old);
+                FlushInstructionCache(GetCurrentProcess(), (void *)0x0048B5E7, 7);
+                g_log.line("sound: the game mixes at %d Hz (MixRate; the original 24000)", rate);
+            }
+        }
+    }
     if (ImportTable(exe).hook_ordinal("DSOUND.dll", 1, (void *)h_DirectSoundCreate)) g_log.line("sound: DirectSoundCreate answered by SDL3 sound");
     else g_log.line("sound: the exe's DirectSoundCreate import was not found; the game's own DirectSound");
 }

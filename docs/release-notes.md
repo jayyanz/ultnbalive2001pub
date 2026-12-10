@@ -3,6 +3,64 @@
 Owned by the development chat. One section per release, written as the work is done and checked again at the
 release candidate. Every change is listed, original-game faults fixed included (decisions P5).
 
+## Release 6.1: standards catch-up (version 0.4.1)
+
+Status: finalised on 10 Dec 2026 (build 20261210.2100). Tested on a desktop (3840x2160, 120 Hz) and a Windows 11 handheld (1920x1080)
+with installs made by this build's installer from the disc's ISO. Every test passed, apart from two that could not be
+done: the later pressing of the disc (tested in Wine only) and a pad SDL does not know (untested).
+
+| Package (in `Builds\Release 0.4.1 (20261210.2100)\`) | SHA-256 |
+|---|---|
+| `ultnbalive2001-0.4.1-setup.exe` | `325200590f51ed7dc21c5341d92f9cda895a7ee6acce1119f92a7010b46d11bd` |
+| `ultnbalive2001-0.4.1.zip` | `1528e93010a4a6ea28c1798eaab0513b5c2b0289d8e40b300288b2ee2e2b03fc` |
+| `ultnbalive2001-0.4.1-debug.zip` | `ee57e175e1b9ca5ecd9f03d65eded037a24077e914efac653a34d60a443f050a` |
+| `THIRD-PARTY-NOTICES.txt` | `af8d71844586e9632149b0a39f0081b9f149852bd2372ed279599c8367538433` |
+
+The installer carries the zip's ten files and writes them after the disc, so a fresh install needs only the installer.
+To update an install, run the installer on the game folder with Update, or unzip `ultnbalive2001-0.4.1.zip` into it.
+
+### New and changed
+
+- **Installer:** the template's installer. Repair (mends missing or damaged game files, keeps and backs up your saves
+  and settings), Update (our files only), a Play button, refuses Program Files, sharp at any display scaling. A copy
+  of the disc with a game folder missing is refused before anything is written (one file of every folder is checked), and a first install that fails or is stopped leaves nothing
+  behind. Files of older versions are left where they are, as in 0.4.0.
+  New command line: `/source <disc> /dest <folder> /extra1 <nbawin.exe> [/update] [/silent]`.
+- **Controller database:** the community `gamecontrollerdb.txt` (SDL_GameControllerDB) ships beside SDL3 and maps pads
+  SDL does not know by itself (`[pads] ControllerDb=1`; 0 = SDL's own only). On the Enhancements screen (Sound and Pads).
+- **Score and clock size** (`[ddraw] HudScale`, 50 to 200 per cent; 100 = as the game draws them; Enhancements, Picture):
+  the match overlays grow or shrink from their corner or edge, panel and text together. Player names are not
+  overlays and keep their size.
+- **VSync** (`[ddraw] VSync=0|1|2`: off as 0.4.0, on, or adaptive) and **variable refresh** (`VariableRefresh=1`, the
+  default: the flip model with tearing allowed, so G-Sync and FreeSync screens follow the game in its borderless
+  window; 0 = 0.4.0's swap chain). Both on the Enhancements screen (Picture). The frame rate limit and the even motion
+  are unchanged.
+- **Sound follows the output device:** plugging in a headset, choosing other speakers or pulling out a USB device moves
+  the game's sound to Windows' new default output without a restart (SDL3 does it; the log now says when).
+- **Presets** (Enhancements, Start and Exit, outside a match): Original puts every setting back as the game was before
+  these fixes; Enhanced, our defaults. Picking one shows its values on every page at once, before anything is kept;
+  changing any of them shows Custom. Display, the sound buffer and the Windows key are left as you set them.
+- **16-bit look** (`[ddraw] Look16`; Enhancements, 3D Graphics; off by default): 16-bit colour (5, 6, 5) with the 3dfx
+  ordered dither, in steps of the game's own pixels. Voodoo 1 shows the dither; Voodoo 2 and Voodoo 3 add the card's
+  output filter (4x1 along the line, or 2x2), which smooths the dither and keeps edges sharp. Works with widescreen
+  and the CRT filter.
+- **Not done, after a look:** cleaner mixing (the game's music is 24 kHz, the rate it mixes at), smooth see-through
+  edges (the game already blends all of them) and mip levels for textures without them (every 3D texture has its own).
+  See `docs/investigations.md` 11.1, 11.2 and 11.5.
+
+### New and changed files
+
+| File | What changed |
+|---|---|
+| `ultnbalive2001-0.4.1-setup.exe` | The template's installer (repair, update, Play, part copies refused). Imports now ADVAPI32, bcrypt, COMCTL32, GDI32, KERNEL32, msvcrt, ole32, SHELL32, USER32 (COMDLG32 gone) |
+| `ultnbalive2001_core.dll` | Controller database, presets, the overlay layers for the score size |
+| `ddraw.dll` | Score and clock size, VSync and variable refresh, the 16-bit look |
+| `ultnbalive2001.ini.default` | New settings: `[pads] ControllerDb`, `[ddraw] HudScale`, `VSync`, `VariableRefresh`, `Look16`; a note on presets |
+| `gamecontrollerdb.txt`, `gamecontrollerdb-LICENSE.txt` | New: the community controller database and its zlib licence |
+| `THIRD-PARTY-NOTICES.txt` | New: the libFLAC notice (the installer carries libFLAC), in the game folder and beside the setup |
+
+`dinput.dll`, `ddraw.dll` and `ultnbalive2001_core.dll` import the same DLLs and export the same names as in 0.4.0.
+
 ## Release 6: front end (version 0.4.0, build 20261209.2100)
 
 Status: finalised on 9 Dec 2026. Tested on two PCs: a desktop (3840x2160, 120 Hz) with the Debug builds of every

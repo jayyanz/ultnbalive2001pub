@@ -45,47 +45,43 @@ Shared pieces: `common/nba2001_build.h` (version and build name), `common/versio
 `nba2001::Sha256`), `common/nba2001_exe.h` (the known nbawin.exe files by size and hash: `nba2001::exe`).
 `tools/tables.sh` prints or compares the import and export tables of built files.
 
-## Installer (installer/installer.cpp, ultnbalive2001-<version>-setup.exe)
+## Installer (installer/, installer_game/, ultnbalive2001-<version>-setup.exe)
 
-A full portable install from the user's disc, as set out in `nba2001-install-and-registry.md` section 4.
+From 0.4.1 the template's installer (`ulttemplate` `src/installer` at `e4f10ce`, copied unchanged into `installer/`;
+`third_party/dr_flac.h` and `tools/build_flac.sh` with it). Only `installer_game/game.h` and `game.cpp` are ours:
+the game's lists, as set out in `nba2001-install-and-registry.md` section 4.
 
-- **Disc check:** the source (drive, mounted ISO or copied disc folder) must hold `cscripts\xpaths.cfg`, `dx7z.dll`,
-  `setup\setup.inx` and `db\origdb\PLAYERS.DBF`. With no source given, the first CD/DVD drive holding them is used
-  (a mounted ISO is a CD/DVD drive).
-- **What is copied:** every folder and file on the disc except the disc-only ones, which is the original setup's
-  Custom set with all components (Program Files, art, front end art, high res textures, animations, ditties, sound
-  FX, music, speech, movies, Castanet). Skipped at the disc root: folders `setup`, `DirectX`, `Support`; files
-  `nbawin.exe` (SafeDisc), `AutoRun.exe`, `AUTORUN.INF`, `nba_uninst.exe`, `nbawin.ico`, `secdrv.sys`, `drvmgt.dll`,
-  and the eight-digit `.TMP`, `.016` and `.256` files (SafeDisc and setup bitmaps). Our own copy loop (1 MB
-  buffer) keeps file times, clears the disc's read-only flag, checks each file's size and deletes a partial copy.
+- **Disc:** a drive, a folder, or an image file read directly (`.iso`, `.cue` with its `.bin`, raw `.img`/`.bin`). The
+  disc is known by `dx7z.dll` (the game's renderer, the same file in both pressings, size and SHA-256): the disc's
+  `nbawin.exe` is SafeDisc and never installed.
+- **Not copied:** `setup`, `DirectX`, `Support`, `autorun`, the later pressing's `ndat`, `eDocs` and `automenu.*`; the
+  disc's `nbawin.exe`, `AutoRun.exe`, `AUTORUN.INF`, `nba_uninst.exe`, `nbawin.ico`, the SafeDisc files and the
+  eight-digit `.TMP`, `.016` and `.256` files.
 - **Folders made:** `media`, `saves`, `userfaces`, `db\curdb`, `db\dbtemp`, `db\temp`, `db\profiles`, `db\workdb`,
-  `stat\player`, `stat\team`, `stat\user`, `logs`. The game sends any of its 47 virtual-path folders that does not
-  exist locally to `<Installed From>` (the disc), so every folder must exist. `xpaths.cfg` names `.\db\temp` for
-  `dbtemp` while the disc has `db\dbtemp`: both are made until a run-time log shows which is used.
-- **nbawin.exe:** identified by size and SHA-256 (`nba2001_exe.h`). The NLSC exe is copied in and checked again.
-  The retail SafeDisc exe (`d3a5e92c...`, 4,332,730 bytes) and the cracked copy (`681bfb07...`, 4,338,328 bytes,
-  the retail exe with a third-party SafeDisc injector added) are refused with an explanation; anything else is
-  refused as unknown.
-- **Not done:** registry, DirectX, 3DSetup, EA registration, Matchup, shortcuts, uninstaller entry. The core
-  (later) answers the game's registry reads, with `Installed From` = the game folder.
-- **Space:** total size plus 16 MB, checked with GetDiskFreeSpaceExA (looked up at run time) or GetDiskFreeSpaceA.
-- **Log:** `<install>\logs\install.log`: paths, exe size and hash, every skipped disc-only item, totals, errors.
-- **Command line:** `/source= /target= /exe= /quiet /overwrite` (values may be quoted). `/quiet` needs all three
-  paths, refuses a folder that already holds `nbawin.exe` unless `/overwrite`, and returns 0 done, 1 bad
-  arguments, 2 not the disc, 3 exe refused, 4 target problem, 5 copy failed, 6 not enough space.
-- **Window:** three fields with Browse buttons (SHBrowseForFolderA, GetOpenFileNameA), a progress bar by bytes,
-  the current file, Install and Cancel. The copy runs on a worker thread; Cancel stops after the current block and
-  deletes the partial file. Copying over an existing install asks first (saves and settings are not on the disc,
-  so they are kept). A manifest gives common controls 6 and DPI awareness on current Windows; Windows 98 ignores it.
-- **Imports:** COMCTL32 (InitCommonControls), COMDLG32 (GetOpenFileNameA), GDI32, KERNEL32, msvcrt, SHELL32
-  (SHBrowseForFolderA, SHGetMalloc, SHGetPathFromIDListA), USER32. All Windows 95/98 functions.
+  `stat\player`, `stat\team`, `stat\user`, `logs`.
+- **nbawin.exe:** the NLSC "Windows 10 Fix" exe is a required extra, checked by size and SHA-256 (3,575,808 bytes,
+  `9ed40d69...`). Any other exe is refused.
+- **The player's files** (saves, rosters, profiles, controller set-ups, the game's `.cfg` and `settings.dat`, our
+  settings and `nba2001fix.ini`) are never replaced and are backed up before an update or repair (the kit).
+- **Repair** (run on an install): mends missing or damaged game files. **Update** (`/update`): our files only.
+  Our files of older versions (`NBALive2001.exe`, `nba2001core.dll`, the old loggers) are left where they are, as in
+  0.4.0. A part copy of the disc is refused before anything is written (`cscripts\xpaths.cfg`, `dx7z.dll` and
+  `db\origdb\PLAYERS.DBF` must be there), and a first install that fails or is stopped is removed again.
+- **Window:** Play starts `nbawin.exe`; a Program Files folder is refused with a reason; sharp at any display scaling.
+- **Command line:** `/source <disc> /dest <folder> /extra1 <nbawin.exe> [/update] [/silent]`. `/silent` returns 0 done,
+  1 bad arguments, 2 not the disc, 3 exe refused, 4 folder problem, 5 copy failed, 6 not enough space, 8 cancelled.
+- **Log:** `<install>\logs\install.log`, with no folder names in it.
+- **Not done:** registry (the core answers the game's reads), DirectX, 3DSetup, shortcuts, uninstaller entry.
+- Third-party: libFLAC (BSD) and dr_flac (public domain or MIT-0), for the template's CD music rip (not used by this
+  game): `third_party/THIRD-PARTY-NOTICES.md`.
 
 ## Tests (tests/)
 
 - `tests/mockdisc.py`: builds a mock disc (the disc's file names, dummy contents, no EA files) from a directory
   listing of the user's own disc copy or install. The listings stay on the user's machine.
 - `tests/installer_test.sh`: the installer's checks in Wine on mock discs of both pressings: file set, sizes,
-  the 12 folders, refusals, spaces in the path, cancel from the window and a second run (28 checks).
+  the 12 folders, images, refusals, a folder holding other files, repair, update and the backup (0.4.1).
+  `installer_test.sh <work> <NLSC nbawin.exe> <early.json> <late.json> <dx7z.dll>`: the user's own files stay local.
 - `tests/harness.sh`: the Wine harness driver for the game itself (set-up in its header): registry in the Wine
   prefix until the core exists, loggers into the harness copy, start, keys, clicks, screenshots.
 
@@ -122,10 +118,13 @@ Never part of a release.
   `core/pads_sdl.inc`: up to four SDL3 game pads as stand-in DirectInput joysticks (`[pads]`); the Debug
   build's `TestPad=<file>` drives an SDL virtual pad from a file ("<SDL button mask, hex> <x> <y>").
   `core/rumble_events.inc`: the six match events that will rumble, hooked at the game's event dispatcher,
-  and which pad has the player.
+  and which pad has the player. `gamecontrollerdb.txt` (pinned, `third_party/`) is added to SDL's mappings at start when
+  `[pads] ControllerDb=1`. Debug `[sound] MixRate` and `MixDump=<seconds>` (spike S6.5, check 35).
 - `ddraw/ddraw.cpp` (ddraw.dll): our DirectDraw 7 / Direct3D 7 on Direct3D 11:
   the interfaces, surfaces and device. `ddraw/d3d11_render.inc`: the Direct3D 11 renderer (render target,
-  triangles, textures, the 2D layer for locked pixels, read-back, shaders compiled at start). `tools/gen_ddraw_stubs.py` makes `ddraw/ddraw_stubs.inc` from
+  triangles, textures, the 2D layer for locked pixels, read-back, shaders compiled at start; from 0.4.1 `HudScale` on
+  the overlay layers the core names, `VSync` and `VariableRefresh` on the flip-model swap chain, `Look16` in the
+  main shader with the `ps_vfilter` pass for the Voodoo 2 and 3 output filters). `tools/gen_ddraw_stubs.py` makes `ddraw/ddraw_stubs.inc` from
   `ddraw_log/ddraw_ifaces.txt`: a stub per method that logs its first call until the method is written.
 - `kit/` (do not edit here): the shared ult kit from the ulttemplate project, updated by `tools/ult/kit_update.sh`; built into the
   core and the wrapper (`build.sh`). `common/nba2001_kit.h` joins it to our code: settings through `kit::get`/`set`, the safe

@@ -25,6 +25,7 @@ struct CoreLink {
     volatile LONG match_view;                          /* 1 from when the game turns to the match's display (its loading screen still up), 0 for the menus' (the core sets it) */
     volatile LONG match_runs;                          /* 1 once the match itself has run since then (the core sets it) */
     void (__cdecl *closed)(void);                      /* the game's window was closed (the wrapper calls it, on the window's thread) */
+    volatile LONG overlay_layer;                       /* which of the overlay routine's seven layers is drawing now, 1 to 7; 0 = none (the core sets it) */
 };
 
 /* the width of a wide game display of h lines on a screen of sw x sh (0 = the screen is not wider than 4:3) */

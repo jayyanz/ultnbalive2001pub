@@ -1211,9 +1211,14 @@ static void __fastcall wide_view(void *view, void *edx, void *arg)
    WideOverlays=screen everything else is laid out for the whole width and not moved; this layer still is, so
    its banner stays in the middle and its corner art (g_wide_edge_w) reaches the picture's corner. */
 static LONG g_wide_mid;
+/* Every layer of the overlay routine passes through here, so the wrapper knows which one draws (CoreLink.overlay_layer:
+   HudScale grows the corner panels from their corner; the player markers are not overlays and keep their size). The first layer is the
+   presentation one (see above); the return address says which layer this is. */
+static void __fastcall overlay_layer(void *view, void *edx, void *arg);
 static void __fastcall wide_first_layer(void *view, void *edx, void *arg)
 {
     (void)edx;
+    g_link.overlay_layer = 1;
     if (g_wide_edges && g_wide_mid && g_wide_shift) {
         wide_flush_fwd();
         g_link.shift_x = g_wide_mid;
@@ -1221,6 +1226,20 @@ static void __fastcall wide_first_layer(void *view, void *edx, void *arg)
         wide_flush_fwd();
         g_link.shift_x = 0;
     } else ((void (__fastcall *)(void *, void *, void *))0x00426D90)(view, NULL, arg);
+    g_link.overlay_layer = 0;
+}
+static void __fastcall overlay_layer(void *view, void *edx, void *arg)
+{
+    static const uint32_t ret[] = { 0x00611E08, 0x00611E3A, 0x00611E55, 0x00611E61, 0x00611E76, 0x00611E90 };
+    uint32_t back = (uint32_t)(uintptr_t)__builtin_return_address(0);
+    int i;
+    (void)edx;
+    for (i = 0; i < 6 && ret[i] != back; i++) ;
+    wide_flush_fwd();                                   /* what the game batched so far belongs to the layer before */
+    g_link.overlay_layer = i < 6 ? i + 2 : 0;
+    ((void (__fastcall *)(void *, void *, void *))0x00426D90)(view, NULL, arg);
+    wide_flush_fwd();
+    g_link.overlay_layer = 0;
 }
 
 static void __fastcall wide_overlays(void *self, void *edx, void *arg)
@@ -1332,6 +1351,20 @@ static void wide_setup(void)
     } else {
         static const BYTE code[5] = { 0xE8, 0xAF, 0x4F, 0xE1, 0xFF };      /* call 0x426D90 at 0x611DDC */
         patch_call(0x00611DDC, code, (void *)wide_first_layer, "widescreen: the presentation layer of the overlays");
+        static const uint32_t at[] = { 0x00611E03, 0x00611E35, 0x00611E50, 0x00611E5C, 0x00611E71, 0x00611E8B };
+        int ok_layers = 1;
+        for (i = 0; i < 6; i++) {
+            BYTE lc[5] = { 0xE8 };
+            int32_t rel = (int32_t)(0x00426D90 - (at[i] + 5));
+            memcpy(lc + 1, &rel, 4);
+            if (memcmp((void *)(uintptr_t)at[i], lc, 5)) { ok_layers = 0; break; }
+        }
+        if (ok_layers) for (i = 0; i < 6; i++) {
+            BYTE lc[5] = { 0xE8 };
+            int32_t rel = (int32_t)(0x00426D90 - (at[i] + 5));
+            memcpy(lc + 1, &rel, 4);
+            patch_call(at[i], lc, (void *)overlay_layer, "the overlay routine's layers tell the wrapper which one draws (HudScale)");
+        }
     }
     {   /* WideOverlays=screen (default since build 20261206.1000, the project's choice at the final check): the score, clocks and
            boxes are laid out for the whole picture, so what sits at an edge sits at the screen's edge;

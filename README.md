@@ -5,19 +5,22 @@ is protected with SafeDisc 2, which Windows 10 and 11 cannot run. This project k
 current PCs without changing any of its files: an installer copies the game from your own disc, and a
 set of DLLs sit next to the game and fix it in memory as it runs. You start the game with its own `nbawin.exe`.
 
-![A match in widescreen at 1920x1080](docs/screenshots/screenshot-1.jpg)
+![A match in widescreen at 1920x1080](media/screenshots/2-play-wide-enhanced.jpg)
 
-| | |
+| Original | Enhanced |
 |---|---|
-| ![Close-up at 1920x1080](docs/screenshots/screenshot-2.jpg) | ![Close-up at 1920x1080](docs/screenshots/screenshot-3.jpg) |
+| ![A match as the game drew it, 4:3](media/screenshots/2-play-wide-original.jpg) | ![The same match in widescreen](media/screenshots/2-play-wide-enhanced.jpg) |
+| ![Player introductions as the game drew them, 4:3](media/screenshots/3-play-close-original.jpg) | ![Player introductions in widescreen](media/screenshots/3-play-close-enhanced.jpg) |
+| ![The main menu](media/screenshots/1-menu.jpg) | ![The Enhancements screen](media/screenshots/4-options.jpg) |
 
-*Screenshots from a development build of version 0.3.0 (widescreen, texture detail Maximum, 1920x1080).*
+*Screenshots of version 0.4.1 at 1920x1080: Original is the Original preset, Enhanced the defaults.*
 
 Work in progress. Version 0.1.0 is a beta (preview); version 0.2.0 (Release 3) adds sound, game pads and rumble;
 version 0.3.0 (Releases 4 and 5) adds even motion, widescreen matches and the graphics options; version 0.4.0
-(Release 6) adds the Enhancements screen. So far:
+(Release 6) adds the Enhancements screen; version 0.4.1 (Release 6.1) adds the template's installer, VSync and
+variable refresh, the score size, the 16-bit look and presets. So far:
 
-**The installer** (`ultnbalive2001-0.4.0-setup.exe`).
+**The installer** (`ultnbalive2001-0.4.1-setup.exe`).
 
 - Copies the full game (every component of the original setup) from your disc, a disc image (`.iso`, or
   `.cue` and `.bin`), or a copy of the disc, into a folder of your choice. Portable: nothing is written to the registry, no
@@ -74,6 +77,17 @@ of dgVoodoo):
 - The CRT filter has a resolution of its own (Low Definition, Standard Definition, High Definition, Full HD), and the pad's CRT switch is remembered.
 - Alt+F4 and closing from the taskbar quit the game.
 
+**Standards catch-up** (Release 6.1, version 0.4.1):
+
+- The template's installer: Repair (mends the game files, keeps your saves and settings), Update (our files only),
+  a Play button. A part copy of the disc is refused before anything is written.
+- VSync (off, on or adaptive) and variable refresh (G-Sync and FreeSync follow the game; on by default).
+- Score and clock size (`HudScale`, 50 to 200 per cent).
+- The 16-bit look (`Look16`, off by default): 16-bit colour with the 3dfx dither, and the Voodoo 2 or Voodoo 3 output filter.
+- Presets on the Enhancements screen: Original (as the game was before our fixes) and Enhanced (our defaults).
+- The community controller database for pads SDL does not know by itself (`ControllerDb`), and the sound follows
+  Windows when you change the output device.
+
 Keys: Alt+Enter full screen or window, Page Down screenshot (PNG), Ctrl+F11 frame rate, Alt+F4 quit, Shift held at the start for
 a safe start (the game as it shipped, that run only). Logs are in `logs\`; your saves are backed up to `backup\` when a new
 version first runs.
@@ -105,18 +119,19 @@ game. No EA code, data or art, and no exe, is included in this project or its do
 ## Install
 
 1. Insert the disc, or have its image (an `.iso`, or a `.cue` with its `.bin`) or a full copy of the disc in
-   a folder. An image does not need mounting: choose it with the **Image...** button.
-2. Run `ultnbalive2001-0.4.0-setup.exe`. It finds the disc drive by itself; choose the install folder and the
-   NLSC `nbawin.exe` (it is picked up automatically if it sits next to the installer).
-3. Press Install. The full game is 606 files, about 545 MB, and the installer then writes our own files.
-   A log is written to `logs\install.log` in the install folder. Start the game with `nbawin.exe`.
+   a folder. An image does not need mounting.
+2. Run `ultnbalive2001-0.4.1-setup.exe`. Choose the disc, the install folder (not in Program Files) and the
+   NLSC `nbawin.exe`.
+3. Press Install. The full game is about 545 MB, and the installer then writes our own files. A log is written to
+   `logs\install.log` in the install folder. Press Play, or start the game with `nbawin.exe`.
 
-To update an existing install instead, copy the files of the Main zip into the game folder.
+Run the installer on an install to repair it (missing or damaged files; your saves and settings are kept and backed
+up first), or tick Update to write our files only. Or copy the files of the zip into the game folder.
 
-Command line, for scripted installs and tests:
-`ultnbalive2001-0.4.0-setup.exe /source=<disc> /target=<folder> /exe=<nbawin.exe> /quiet [/overwrite]`
-(exit code 0 done, 1 bad arguments, 2 not the disc, 3 exe refused, 4 target problem, 5 copy failed,
-6 not enough space).
+Command line, for scripted installs:
+`ultnbalive2001-0.4.1-setup.exe /source <disc> /dest <folder> /extra1 <nbawin.exe> [/update] [/silent]`
+(exit code 0 done, 1 bad arguments, 2 not the disc, 3 exe refused, 4 folder problem, 5 copy failed,
+6 not enough space, 8 cancelled).
 
 ## Building
 
@@ -140,6 +155,8 @@ generated on the user's machine from their own files. See [CONTRIBUTING.md](CONT
 | Component | Licence | Licence file |
 |---|---|---|
 | SDL 3.2.26 (`src/third_party/SDL3.dll`, 32-bit, as built by libsdl.org; the same file as in ultnbalive98) | zlib | `src/third_party/SDL3-LICENSE.txt` |
+| SDL_GameControllerDB `gamecontrollerdb.txt` (commit c0f11d40, the community controller database), read by our core | zlib | `src/third_party/gamecontrollerdb-LICENSE.txt` (shipped beside it) |
+| libFLAC 1.4.3 and dr_flac, in the installer (the template's CD music rip, not used by this game) | BSD and public domain or MIT-0 | `src/third_party/THIRD-PARTY-NOTICES.md` (shipped as `THIRD-PARTY-NOTICES.txt` beside the setup and in the game folder) |
 | CRT filter shaders: crt-hyllian (The DOSBox Staging Team, Hyllian, Tyrells; mask by hunterk, public domain) and vga-1080p (The DOSBox Staging Team), ported to HLSL in `src/ddraw/d3d11_render.inc`, as in ultnbalive98 | MIT | `src/third_party/CRT-SHADERS-LICENSE.txt` (shipped in every package) |
 | Sharpening after the published method of AMD FidelityFX CAS (contrast-adaptive sharpening); our own short shader, no AMD source file included | MIT (the method's reference code) | Notice here; https://github.com/GPUOpen-Effects/FidelityFX-CAS |
 | Edge smoothing after the published idea of FXAA (Timothy Lottes, NVIDIA); our own shader, no NVIDIA source included | None needed | Notice here |

@@ -48,6 +48,7 @@ public:
     const char *(__cdecl *GetGamepadName)(void *);
     bool (__cdecl *RumbleGamepad)(void *, uint16_t low, uint16_t high, uint32_t ms);
     void (__cdecl *free)(void *);
+    int (__cdecl *AddGamepadMappingsFromFile)(const char *);      /* optional: the community database (standard 14) */
     /* the test pad (load_virtual) */
     uint32_t (__cdecl *AttachVirtualJoystick)(const SdlVirtualJoystickDesc *);
     void *(__cdecl *OpenJoystick)(uint32_t);
@@ -61,7 +62,8 @@ public:
         return dll_ && get(&UpdateGamepads, "SDL_UpdateGamepads") && get(&FlushEvents, "SDL_FlushEvents") && get(&GetGamepads, "SDL_GetGamepads") &&
                get(&OpenGamepad, "SDL_OpenGamepad") && get(&CloseGamepad, "SDL_CloseGamepad") && get(&GamepadConnected, "SDL_GamepadConnected") &&
                get(&GetGamepadButton, "SDL_GetGamepadButton") && get(&GetGamepadAxis, "SDL_GetGamepadAxis") &&
-               get(&GetGamepadName, "SDL_GetGamepadName") && get(&RumbleGamepad, "SDL_RumbleGamepad") && get(&free, "SDL_free");
+               get(&GetGamepadName, "SDL_GetGamepadName") && get(&RumbleGamepad, "SDL_RumbleGamepad") && get(&free, "SDL_free") &&
+               (get(&AddGamepadMappingsFromFile, "SDL_AddGamepadMappingsFromFile") || true);
     }
     bool load_virtual()
     {
