@@ -35,12 +35,14 @@
    .def file, so a global name would be exported. */
 static volatile LONG g_movie_playing __asm__("_nba2001_movie_playing") __attribute__((used));
 static void *g_movie_return __asm__("_nba2001_movie_return") __attribute__((used));
-/* [core] SkipEaMovie, SkipIntroMovie (Release 6): not played at all. Told by the return address which call this is. */
+/* [core] SkipEaMovie, SkipIntroMovie (Release 6): not played at all. Told by the return address which call this is.
+   SkipIntroMovie's default is 0 when the PS2 movies are in use (Release 8.1, question Q1 (b)): a set value wins. */
+static const char *skip_default(const char *key);         /* movies.inc */
 static int __cdecl movie_skip(uint32_t back) __asm__("_nba2001_movie_skip") __attribute__((used));
 static int __cdecl movie_skip(uint32_t back)
 {
     const char *key = back == 0x004F6D46 ? "SkipEaMovie" : back == 0x004F6DAD ? "SkipIntroMovie" : NULL;
-    int skip = key && g_settings.get_int(key, 1);
+    int skip = key && g_settings.get_int(key, atoi(skip_default(key)));
     if (key) g_log.line("start-up: %s=%d", key, skip);
     return skip;
 }

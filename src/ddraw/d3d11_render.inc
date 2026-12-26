@@ -86,6 +86,12 @@ static const char g_hlsl[] =
 "QO vs_quad(uint id : SV_VertexID) { QO o; o.t = float2(id == 1 ? 2.0 : 0.0, id == 2 ? 2.0 : 0.0);\n"
 "  o.p = float4(o.t.x * 2.0 - 1.0, 1.0 - o.t.y * 2.0, 0, 1); return o; }\n"
 "float4 ps_quad(QO i) : SV_Target { return tx.Sample(sm, i.t); }\n"
+/* the PS2 movies: Y in tx (t0), Cb and Cr at t3 and t4; BT.601, limited range (16-235, 16-240) */
+"Texture2D tcb : register(t3); Texture2D tcr : register(t4);\n"
+"float4 ps_yuv(QO i) : SV_Target {\n"
+"  float y = (tx.Sample(sm, i.t).r * 255.0 - 16.0) / 219.0;\n"
+"  float cb = (tcb.Sample(sm, i.t).r * 255.0 - 128.0) / 224.0, cr = (tcr.Sample(sm, i.t).r * 255.0 - 128.0) / 224.0;\n"
+"  return float4(saturate(float3(y + 1.402 * cr, y - 0.344136 * cb - 0.714136 * cr, y + 1.772 * cb)), 1.0); }\n"
 "float4 ps_opaque(QO i) : SV_Target { return float4(tx.Sample(sm, i.t).rgb, 1.0); }\n"
 /* The three passes on the finished 3D of a match, before the game's overlays are drawn over it (post()).
    misc.xy = one pixel of the target; ops.x = sharpening 0..1; ops.y = 1 for debanding. */
@@ -1447,6 +1453,79 @@ public:
         if (InterlockedIncrement(&g_disp.frames) == 1) g_log.line("first frame shown (%lux%lu, flipped)", back->w, back->h);
     }
 
+    /* The PS2 movies (Release 8.1, nba2001_link.h): the core's decoder gives three 8-bit planes; they are drawn
+       straight to the window, in the largest 4:3 rectangle that fits, black around it, with no CRT filter or Scaling
+       (decision M4) and the screen's own pacing left to the core (the audio clock). */
+    ID3D11Texture2D *mv_tex_[3] = {};
+    ID3D11ShaderResourceView *mv_srv_[3] = {};
+    ID3D11PixelShader *ps_yuv_ = NULL;
+    DWORD mv_w_ = 0, mv_h_ = 0;
+    LONG mv_frames_ = 0;
+
+    int movie_begin(DWORD w, DWORD h)
+    {
+        UINT keep = samples_;
+        ID3DBlob *b;
+        int ok = 1;
+        if (!w || !h || (w | h) & 1) return 0;
+        if (!dev_ && !start(g_disp.w ? g_disp.w : 640, g_disp.h ? g_disp.h : 480)) { g_log.line("movies: no Direct3D 11 device yet"); return 0; }
+        movie_end();
+        if (!ps_yuv_) {
+            if ((b = compile("ps_yuv", "ps_4_0")) == NULL) return 0;
+            ok = SUCCEEDED(ID3D11Device_CreatePixelShader(dev_, ID3D10Blob_GetBufferPointer(b), ID3D10Blob_GetBufferSize(b), NULL, &ps_yuv_));
+            ID3D10Blob_Release(b);
+            if (!ok) return 0;
+        }
+        samples_ = 1;
+        for (int i = 0; i < 3 && ok; i++)
+            ok = tex(i ? w / 2 : w, i ? h / 2 : h, DXGI_FORMAT_R8_UNORM, D3D11_BIND_SHADER_RESOURCE, D3D11_USAGE_DEFAULT, 0, &mv_tex_[i]) &&
+                 SUCCEEDED(ID3D11Device_CreateShaderResourceView(dev_, (ID3D11Resource *)mv_tex_[i], NULL, &mv_srv_[i]));
+        samples_ = keep;
+        if (!ok) { movie_end(); g_log.line("movies: could not make the %lux%lu planes", w, h); return 0; }
+        mv_w_ = w; mv_h_ = h; mv_frames_ = 0;
+        return 1;
+    }
+
+    void movie_frame(const BYTE *y, const BYTE *u, const BYTE *v, int ys, int cs)
+    {
+        float black[4] = { 0, 0, 0, 1 };
+        const BYTE *plane[3] = { y, u, v };
+        ID3D11ShaderResourceView *none[5] = {};
+        DWORD sw = g_pic.sw, sh = g_pic.sh, pw, ph;
+        if (!mv_srv_[0] || !swap_v_) return;
+        for (int i = 0; i < 3; i++) ID3D11DeviceContext_UpdateSubresource(ctx_, (ID3D11Resource *)mv_tex_[i], 0, NULL, plane[i], (UINT)(i ? cs : ys), 0);
+        pw = sh * 4 / 3; ph = sh;
+        if (pw > sw) { pw = sw; ph = sw * 3 / 4; }
+        ID3D11DeviceContext_ClearRenderTargetView(ctx_, swap_v_, black);
+        view((int)(sw - pw) / 2, (int)(sh - ph) / 2, pw, ph);
+        ID3D11DeviceContext_OMSetRenderTargets(ctx_, 1, &swap_v_, NULL);
+        ID3D11DeviceContext_OMSetBlendState(ctx_, bs_off_, NULL, 0xFFFFFFFF);
+        ID3D11DeviceContext_OMSetDepthStencilState(ctx_, dss_off_, 0);
+        ID3D11DeviceContext_RSSetState(ctx_, rs_);
+        ID3D11DeviceContext_IASetInputLayout(ctx_, NULL);
+        ID3D11DeviceContext_IASetPrimitiveTopology(ctx_, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        ID3D11DeviceContext_VSSetShader(ctx_, vs_quad_, NULL, 0);
+        ID3D11DeviceContext_PSSetShader(ctx_, ps_yuv_, NULL, 0);
+        ID3D11DeviceContext_PSSetShaderResources(ctx_, 0, 1, &mv_srv_[0]);
+        ID3D11DeviceContext_PSSetShaderResources(ctx_, 3, 2, &mv_srv_[1]);
+        ID3D11DeviceContext_PSSetSamplers(ctx_, 0, 1, &samp_linear_);
+        ID3D11DeviceContext_Draw(ctx_, 3, 0);
+        ID3D11DeviceContext_PSSetShaderResources(ctx_, 0, 5, none);
+        IDXGISwapChain_Present(swap_, vsync_ == 1 ? 1 : 0, vsync_ != 1 && tearing_ ? DXGI_PRESENT_ALLOW_TEARING : 0);
+        if (InterlockedIncrement(&mv_frames_) == 1)
+            g_log.line("movies: first frame shown, %lux%lu planes in %lux%lu at (%lu,%lu) of %lux%lu", mv_w_, mv_h_, pw, ph, (sw - pw) / 2, (sh - ph) / 2, sw, sh);
+    }
+
+    void movie_end(void)
+    {
+        for (int i = 0; i < 3; i++) {
+            if (mv_srv_[i]) { ID3D11ShaderResourceView_Release(mv_srv_[i]); mv_srv_[i] = NULL; }
+            if (mv_tex_[i]) { ID3D11Texture2D_Release(mv_tex_[i]); mv_tex_[i] = NULL; }
+        }
+        if (mv_w_) g_log.line("movies: %ld frames shown", (long)mv_frames_);
+        mv_w_ = mv_h_ = 0;
+    }
+
     void clear(surf *back, DWORD flags, D3DCOLOR color, float z)
     {
         if (!back || !start(back->w, back->h)) return;
@@ -1635,6 +1714,52 @@ public:
         }
     }
 
+    /* Release 8.3, the PS2 crowd (CoreLink.crowd_tl): triangles with depth test and write after the arena's draw.
+       tex < 0: solid colour; otherwise one of crowd_tex's textures, modulated twice by the vertex colour (the PS2's own
+       blend), cut out by alpha. */
+    surf crowd_surf_[64];
+    int crowd_ntex_ = 0;
+    int crowd_tex(const void *bgra, int w, int h)
+    {
+        D3D11_TEXTURE2D_DESC d;
+        D3D11_SUBRESOURCE_DATA sd;
+        surf *s;
+        if (!dev_ || crowd_ntex_ >= 64 || w <= 0 || h <= 0) return -1;
+        s = &crowd_surf_[crowd_ntex_];
+        memset(s, 0, sizeof *s);
+        memset(&d, 0, sizeof d);
+        d.Width = (UINT)w; d.Height = (UINT)h; d.MipLevels = 1; d.ArraySize = 1; d.SampleDesc.Count = 1;
+        d.BindFlags = D3D11_BIND_SHADER_RESOURCE; d.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        sd.pSysMem = bgra; sd.SysMemPitch = (UINT)w * 4; sd.SysMemSlicePitch = 0;
+        if (FAILED(ID3D11Device_CreateTexture2D(dev_, &d, &sd, &s->tex))) return -1;
+        if (FAILED(ID3D11Device_CreateShaderResourceView(dev_, (ID3D11Resource *)s->tex, NULL, &s->srv))) return -1;
+        s->w = (DWORD)w; s->h = (DWORD)h; s->bpp = 32; s->levels = 1; s->mem = (BYTE *)bgra; s->ref = 1;
+        return crowd_ntex_++;
+    }
+    void crowd_tl(surf *back, const void *verts, DWORD nverts, const WORD *idx, DWORD nidx, int tex)
+    {
+        DWORD rs[256], tss0[32];
+        surf *t0 = st_.tex[0];
+        memcpy(rs, st_.rs, sizeof rs); memcpy(tss0, st_.tss[0], sizeof tss0);
+        st_.tex[0] = tex >= 0 && tex < crowd_ntex_ ? &crowd_surf_[tex] : NULL;
+        st_.rs[D3DRENDERSTATE_ZENABLE] = 1; st_.rs[D3DRENDERSTATE_ZWRITEENABLE] = 1; st_.rs[D3DRENDERSTATE_ZFUNC] = D3DCMP_LESSEQUAL;
+        st_.rs[D3DRENDERSTATE_ALPHABLENDENABLE] = 0; st_.rs[D3DRENDERSTATE_CULLMODE] = D3DCULL_NONE;
+        st_.rs[D3DRENDERSTATE_SPECULARENABLE] = 0; st_.rs[D3DRENDERSTATE_FOGENABLE] = 0;
+        if (st_.tex[0]) {
+            st_.rs[D3DRENDERSTATE_ALPHATESTENABLE] = 1; st_.rs[D3DRENDERSTATE_ALPHAFUNC] = D3DCMP_GREATER; st_.rs[D3DRENDERSTATE_ALPHAREF] = 0x60;
+            st_.tss[0][D3DTSS_COLOROP] = D3DTOP_MODULATE2X; st_.tss[0][D3DTSS_COLORARG1] = D3DTA_TEXTURE; st_.tss[0][D3DTSS_COLORARG2] = D3DTA_DIFFUSE;
+            st_.tss[0][D3DTSS_ALPHAOP] = D3DTOP_SELECTARG1; st_.tss[0][D3DTSS_ALPHAARG1] = D3DTA_TEXTURE;
+            st_.tss[0][D3DTSS_ADDRESSU] = st_.tss[0][D3DTSS_ADDRESSV] = D3DTADDRESS_WRAP;
+        } else {
+            st_.rs[D3DRENDERSTATE_ALPHATESTENABLE] = 0;
+            st_.tss[0][D3DTSS_COLOROP] = D3DTOP_SELECTARG1; st_.tss[0][D3DTSS_COLORARG1] = D3DTA_DIFFUSE;
+            st_.tss[0][D3DTSS_ALPHAOP] = D3DTOP_SELECTARG1; st_.tss[0][D3DTSS_ALPHAARG1] = D3DTA_DIFFUSE;
+        }
+        st_.blend_dirty = st_.depth_dirty = st_.samp_dirty = 1;
+        draw(back, verts, nverts, idx, nidx);
+        memcpy(st_.rs, rs, sizeof rs); memcpy(st_.tss[0], tss0, sizeof tss0); st_.tex[0] = t0;
+        st_.blend_dirty = st_.depth_dirty = st_.samp_dirty = 1;
+    }
     void draw(surf *back, const void *verts, DWORD nverts, const WORD *idx, DWORD nidx)
     {
         D3D11_MAPPED_SUBRESOURCE m;

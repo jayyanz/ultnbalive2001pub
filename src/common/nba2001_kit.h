@@ -29,7 +29,7 @@ const kit::Value kSafe[] = {
     { "core", "WideOverlays", "4:3" }, { "core", "DistanceDetail", "original" }, { "core", "SkipEaMovie", "0" },
     { "core", "SkipIntroMovie", "0" }, { "core", "SkipLegal", "0" }, { "core", "SkipLogos", "0" }, { "core", "SkipTitle", "0" },
     { "core", "SkipQuitQuestion", "0" }, { "core", "PauseWhenAway", "0" },
-    { "pads", "Rumble", "0" }, { "pads", "Extras", "0" },
+    { "pads", "Rumble", "0" }, { "pads", "Extras", "0" }, { "crowd", "Ps2Crowd", "0" },
     { "ddraw", "FullScreen", "0" }, { "ddraw", "Trilinear", "0" }, { "ddraw", "Anisotropy", "0" }, { "ddraw", "Msaa", "0" },
     { "ddraw", "RenderScale", "100" }, { "ddraw", "CRT", "off" }, { "ddraw", "Scaling", "standard" }, { "ddraw", "FullResHeld", "0" },
     { "ddraw", "DepthBits", "16" }, { "ddraw", "Fxaa", "0" }, { "ddraw", "Sharpen", "0" }, { "ddraw", "Deband", "0" },

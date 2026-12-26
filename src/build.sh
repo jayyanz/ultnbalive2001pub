@@ -46,7 +46,7 @@ installer() {
     $RC -o $B/setup_res.o $B/setup.rc
     $CC -std=c++17 -O2 -Wall -s -municode -mwindows -static -Wl,--no-insert-timestamp -ffile-prefix-map="$SRC"=. \
         -D_WIN32_WINNT=0x0A00 -DFLAC__NO_DLL -DULT_PROJECT="\"ultnbalive2001\"" -DULT_VERSION="\"$VERSION\"" -Iinstaller_game -Iinstaller -Ikit -Ibuild/flac/include \
-        -o $O/$SETUP installer/setup.cpp installer/install.cpp installer/disc.cpp installer/rip.cpp kit/saves.cpp kit/log.cpp installer_game/game.cpp $B/setup_res.o \
+        -o $O/$SETUP installer/setup.cpp installer/install.cpp installer/disc.cpp installer/rip.cpp kit/saves.cpp kit/log.cpp installer_game/game.cpp installer_game/ps2crowd.cpp $B/setup_res.o \
         -Lbuild/flac/lib -lFLAC -lbcrypt -lole32 -lshell32 -lcomctl32 -luuid -ladvapi32 -luser32 -lgdi32
     i686-w64-mingw32-objdump -p $O/$SETUP | grep -iE 'DLL Name: (libstdc|libgcc|libwinpthread)' && { echo "build: the installer needs a MinGW runtime DLL"; exit 1; }
     cp $M/THIRD-PARTY-NOTICES.txt $O/                                  # beside the setup too, for the download alone
@@ -82,7 +82,9 @@ game() {   # $1 Main or Debug
     i686-w64-mingw32-ar rcs $B/libkit.a $B/kit/*.o
     KIT="-DNBA2001_KIT -Ikit"; KITLIB="$B/libkit.a -Wl,--exclude-libs,ALL -static -lole32 -luuid -lwindowscodecs -lgdi32 -luser32 -ladvapi32"
     res ultnbalive2001_core.dll "NBA Live 2001 fix: core" 2 $V
-    $CC $CF $KIT -shared -o $O/ultnbalive2001_core.dll core/nba2001core.cpp $B/ultnbalive2001_core.dll.res $KITLIB
+    $CC $CF -msse2 -mfpmath=sse -c -o $B/mpeg2dec.o core/mpeg2dec.cpp     # the PS2 movies' decoder: SSE2 maths (investigations 12.1)
+    i686-w64-mingw32-ar rcs $B/libmpeg2dec.a $B/mpeg2dec.o                  # an archive, so --exclude-libs keeps its names out of the exports
+    $CC $CF $KIT -shared -o $O/ultnbalive2001_core.dll core/nba2001core.cpp $B/ultnbalive2001_core.dll.res $B/libmpeg2dec.a $KITLIB
     res ddraw.dll "NBA Live 2001 fix: DirectX 7 on Direct3D 11" 2 $V
     $CC $CF $KIT -shared -o $O/ddraw.dll ddraw/ddraw.cpp ddraw/ddraw.def $B/ddraw.dll.res -Wl,--enable-stdcall-fixup -ldxguid $KITLIB
     cp common/ultnbalive2001.ini.default $O/

@@ -66,3 +66,16 @@ constexpr wchar_t kMusicDir[] = L"Music";
 
 bool after_copy(Context &c, std::wstring &err);
 }
+
+/* Release 8.1 and 8.3: the PS2 movies and the PS2 3D crowd, made from the player's own NBA Live 2001 PS2 disc (USA, SLUS-201.02), its folder, an
+   .iso, a .cue with its .bin, or a raw .bin, .img or .mdf (the template's second source, ULT_SECOND_SOURCE). Optional;
+   also with "Update our files only", or /update /dest <folder> /source2 <disc> for a re-run. game.cpp */
+#define ULT_SECOND_SOURCE 1
+namespace game {
+constexpr wchar_t kSecondName[] = L"PS2 movies and crowd";
+constexpr wchar_t kSecondLabel[] = L"Optional, the PS2 movies and 3D crowd (49 MB): your NBA Live 2001 PS2 disc (USA), a folder or an image:";
+inline const std::vector<const wchar_t *> kSecondMade = { L"ps2movies\\ps2movies.ini", L"ps2movies\\intro.m2v", L"ps2movies\\intro.wav",
+    L"ps2movies\\ealogo.m2v", L"ps2movies\\ealogo.wav", L"ps2crowd\\ps2crowd.bin" };
+bool second_check(Disc &d, Context &c, std::wstring &err);
+bool second_make(Disc &d, Context &c, std::wstring &err);
+}

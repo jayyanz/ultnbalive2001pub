@@ -181,6 +181,15 @@ private:
             if (int e = check_space(*disc, todo)) return e;
         }
 
+#ifdef ULT_SECOND_SOURCE
+        std::unique_ptr<Disc> disc2;                       /* checked now, used after our files are in (an update too) */
+        if (!o_.source2.empty()) {
+            if (!(disc2 = open_source(o_.source2, err))) return fail(kExtraRefused, std::wstring(game::kSecondName) + L": " + err + L". Nothing was changed.");
+            say(std::wstring(game::kSecondName) + L": " + disc2->describe());
+            GameLog gl(*this);
+            if (!game::second_check(*disc2, c_, err)) return fail(kExtraRefused, std::wstring(game::kSecondName) + L": " + err + L" Nothing was changed.");
+        }
+#endif
         if (!make_dirs(o_.dest)) return fail(kBadFolder, L"Cannot create " + o_.dest + L".");
         make_dirs(o_.dest + L"\\logs");
         log_ready_ = true;
@@ -196,9 +205,16 @@ private:
             if (int e = copy_game(*disc, root, todo)) return e;
             for (auto d : game::kMakeDirs) make_dirs(o_.dest + L"\\" + d);
             if (int e = copy_extras()) return e;
-            if (!game::after_copy(c_, err)) return fail(kCopyFailed, err);
+            { GameLog gl(*this); if (!game::after_copy(c_, err)) return fail(kCopyFailed, err); }
         }
         if (int e = our_files()) return e;
+#ifdef ULT_SECOND_SOURCE
+        if (disc2) {
+            if (c_.cancel) return fail(kCancelled, fresh_ ? L"stopped." : L"stopped. Run the installer on this folder again to finish.");
+            GameLog gl(*this);
+            if (!game::second_make(*disc2, c_, err)) return c_.cancel ? fail(kCancelled, L"stopped.") : fail(kCopyFailed, std::wstring(game::kSecondName) + L": " + err);
+        }
+#endif
         if (disc && game::kCdMusic && o_.music) {
             RipCallbacks cb;
             say(std::wstring(L"CD music: ripping to FLAC") + (disc->needs_double_read() ? L"; every track is read twice and compared" : L""));
@@ -224,6 +240,9 @@ private:
         for (auto &f : payload()) { del(f); del(f + L".default"); }
         for (auto &x : game::kExtras) del(x.dest);
         for (auto f : game::kMade) del(f);
+#ifdef ULT_SECOND_SOURCE
+        for (auto f : game::kSecondMade) del(f);
+#endif
         for (auto f : { L"logs\\install.log", L"backup\\version.txt", L"ult-test.txt" }) del(f);
         del(kMarker);
         remove_empty(o_.dest);
@@ -371,7 +390,14 @@ private:
         say(kProject + L" " + app_version() + L": " + std::to_wstring(ours_.size()) + L" files in place");
         return 0;
     }
-    void say(const std::wstring &l) { c_.log(l); text_ += kit::redact(utf8(l), o_.dest) + "\r\n"; if (log_ready_) flush(); }
+    void say(const std::wstring &l) { c_.log(l); note(l); }
+    void note(const std::wstring &l) { text_ += kit::redact(utf8(l), o_.dest) + "\r\n"; if (log_ready_) flush(); }
+    /* while the game's own code runs, its c.log lines go to install.log as well as the window */
+    struct GameLog {
+        Run &r; std::function<void(const std::wstring &)> keep;
+        explicit GameLog(Run &run) : r(run), keep(run.c_.log) { r.c_.log = [this](const std::wstring &l) { keep(l); r.note(l); }; }
+        ~GameLog() { r.c_.log = keep; }
+    };
     void flush()
     {
         HANDLE h = CreateFileW((o_.dest + L"\\logs\\install.log").c_str(), FILE_APPEND_DATA, FILE_SHARE_READ, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);

@@ -26,6 +26,22 @@ struct CoreLink {
     volatile LONG match_runs;                          /* 1 once the match itself has run since then (the core sets it) */
     void (__cdecl *closed)(void);                      /* the game's window was closed (the wrapper calls it, on the window's thread) */
     volatile LONG overlay_layer;                       /* which of the overlay routine's seven layers is drawing now, 1 to 7; 0 = none (the core sets it) */
+    /* the PS2 movies (Release 8.1), set by the wrapper when the game makes its DirectDraw object; called by the core on the
+       game's thread while the game waits in its movie player: three 8-bit planes (4:2:0, BT.601 limited range), shown in the
+       4:3 picture with black around it, no CRT filter or Scaling. movie_begin answers 0 when it cannot. */
+    int (__cdecl *movie_begin)(DWORD w, DWORD h);
+    void (__cdecl *movie_frame)(const BYTE *y, const BYTE *u, const BYTE *v, int ystride, int cstride);
+    void (__cdecl *movie_end)(void);
+    /* Release 8.3, the PS2 3D crowd (core crowd.inc): pre-transformed triangles (32-byte TL vertices) drawn with depth
+       test and write after the arena model's draw; tex < 0 a solid colour, else one of crowd_tex's textures modulated
+       twice by the vertex colour (the PS2's own blend), cut out by alpha. Set by the wrapper. */
+    void (__cdecl *crowd_tl)(const void *verts, DWORD nverts, const WORD *idx, DWORD nidx, int tex);
+    /* a 32-bit BGRA texture for crowd_tl, kept for the run (at most 64); its number, or -1 */
+    int (__cdecl *crowd_tex)(const void *bgra, int w, int h);
+    /* the last whole frame's mean lit colour of the game's textured 3D (red, green, blue 0..255) and its vertex
+       count, to out[4]; the wrapper adds it up only while crowd is set. Set by the wrapper. */
+    void (__cdecl *light_meter)(float *out);
+    int crowd;                                         /* set by the core: the PS2 crowd is in use */
 };
 
 /* the width of a wide game display of h lines on a screen of sw x sh (0 = the screen is not wider than 4:3) */

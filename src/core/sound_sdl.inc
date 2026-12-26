@@ -110,6 +110,21 @@ public:
         return (DWORD)(pos % ring_bytes_);
     }
 
+    /* the device the game's sound plays on, for a second stream (the PS2 movies); 0 when there is none. Also its
+       rate and buffer size, for the audio clock. */
+    SDL_AudioDeviceID device(int *freq, int *frames)
+    {
+        Lock lock(cs_);
+        SDL_AudioSpec d;
+        SDL_AudioDeviceID id;
+        *freq = *frames = 0;
+        if (!stream_ || !playing_) return 0;
+        id = g_sdl.GetAudioStreamDevice(stream_);
+        memset(&d, 0, sizeof d);
+        if (id && g_sdl.GetAudioDeviceFormat(id, &d, frames)) *freq = d.freq;
+        return id;
+    }
+
     void close()
     {
         Lock lock(cs_);

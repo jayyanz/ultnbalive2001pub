@@ -48,8 +48,11 @@ Shared pieces: `common/nba2001_build.h` (version and build name), `common/versio
 ## Installer (installer/, installer_game/, ultnbalive2001-<version>-setup.exe)
 
 From 0.4.1 the template's installer (`ulttemplate` `src/installer` at `e4f10ce`, copied unchanged into `installer/`;
-`third_party/dr_flac.h` and `tools/build_flac.sh` with it). Only `installer_game/game.h` and `game.cpp` are ours:
-the game's lists, as set out in `nba2001-install-and-registry.md` section 4.
+`third_party/dr_flac.h` and `tools/build_flac.sh` with it). From 0.5.0 at `ulttemplate` branch `second-source`
+(`2453103`): the optional second source. Only `installer_game/` (`game.h`, `game.cpp`, `ps2crowd.h`, `ps2crowd.cpp`) is ours: the game's lists, as
+set out in `nba2001-install-and-registry.md` section 4, and the PS2 movies step (`ULT_SECOND_SOURCE`: `SYSTEM.CNF`,
+the two MPC files' SHA-256, the MPC chunks to `.m2v`, EA ADPCM R1 to a 48 kHz `.wav`, every output checked by
+SHA-256, `ps2movies.ini` last).
 
 - **Disc:** a drive, a folder, or an image file read directly (`.iso`, `.cue` with its `.bin`, raw `.img`/`.bin`). The
   disc is known by `dx7z.dll` (the game's renderer, the same file in both pressings, size and SHA-256): the disc's
@@ -120,6 +123,11 @@ Never part of a release.
   `core/rumble_events.inc`: the six match events that will rumble, hooked at the game's event dispatcher,
   and which pad has the player. `gamecontrollerdb.txt` (pinned, `third_party/`) is added to SDL's mappings at start when
   `[pads] ControllerDb=1`. Debug `[sound] MixRate` and `MixDump=<seconds>` (spike S6.5, check 35).
+  `core/movies.inc` (0.5.0): the PS2 movies. A jump at the MAD player 0x6140D0 (the game's own set-up, skip test and
+  tidy-up around it), the start-up check of `ps2movies\`, the picture through the wrapper's movie entry
+  (`common/nba2001_link.h`), the sound on a logical SDL3 device of its own, the pictures on the sound's clock.
+  `core/mpeg2dec.cpp` (built with `-msse2 -mfpmath=sse`): our MPEG-2 decoder for the subset the two movies use;
+  `tests/mpeg2dec_test.cpp` compares it with reference frames made in the workspace.
 - `ddraw/ddraw.cpp` (ddraw.dll): our DirectDraw 7 / Direct3D 7 on Direct3D 11:
   the interfaces, surfaces and device. `ddraw/d3d11_render.inc`: the Direct3D 11 renderer (render target,
   triangles, textures, the 2D layer for locked pixels, read-back, shaders compiled at start; from 0.4.1 `HudScale` on

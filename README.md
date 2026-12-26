@@ -18,9 +18,10 @@ set of DLLs sit next to the game and fix it in memory as it runs. You start the 
 Work in progress. Version 0.1.0 is a beta (preview); version 0.2.0 (Release 3) adds sound, game pads and rumble;
 version 0.3.0 (Releases 4 and 5) adds even motion, widescreen matches and the graphics options; version 0.4.0
 (Release 6) adds the Enhancements screen; version 0.4.1 (Release 6.1) adds the template's installer, VSync and
-variable refresh, the score size, the 16-bit look and presets. So far:
+variable refresh, the score size, the 16-bit look and presets; version 0.5.0 (Releases 8.1 and 8.3) adds the PS2
+version's intro movies and 3D crowd from your own PS2 disc, and keeps your exhibition teams. So far:
 
-**The installer** (`ultnbalive2001-0.4.1-setup.exe`).
+**The installer** (`ultnbalive2001-0.5.0-setup.exe`).
 
 - Copies the full game (every component of the original setup) from your disc, a disc image (`.iso`, or
   `.cue` and `.bin`), or a copy of the disc, into a folder of your choice. Portable: nothing is written to the registry, no
@@ -77,6 +78,36 @@ of dgVoodoo):
 - The CRT filter has a resolution of its own (Low Definition, Standard Definition, High Definition, Full HD), and the pad's CRT switch is remembered.
 - Alt+F4 and closing from the taskbar quit the game.
 
+**PS2 3D crowd** (Release 8.3, version 0.5.0):
+
+- From the same PS2 disc, the installer also makes the PS2 version's 3D crowd (1.8 MB, `ps2crowd\ps2crowd.bin`).
+  The PS2's 3D people then sit in the lower stands of the arenas with crowd rows (the team arenas, the All-Star game
+  and the historic arena; not One on One's street court), on the PS2's chairs, with the PS2's officials at the
+  scorer's table. They clap, cheer and stand with the game's own crowd, and dim with the arena's lights in the
+  starting line-ups. The upper stands keep the game's own crowd, which its crowd detail setting still drives.
+- Made by our own code from seven files of the disc, each checked by its SHA-256; nothing of the PS2 disc is in this
+  project or its downloads. If one is missing or different, the crowd is skipped and the movies are still made (and
+  the other way round).
+- On the Enhancements screen (Start and Exit): PS2 3D Crowd (on when the file is there) and PS2 Crowd Brightness,
+  both at once, in a match too. Without the file, or on any fault, the game draws its own crowd.
+
+**Exhibition teams kept** (version 0.5.0): an original-game fault fixed. The exhibition team screen always went back
+to Pacers against Lakers; it now keeps the last teams you chose, through a match and from one start to the next
+(`[core] TeamMemory`).
+
+**PS2 intro movies** (Release 8.1, version 0.5.0):
+
+- If you also own NBA Live 2001 for the PlayStation 2 (USA, SLUS-201.02), the installer can make the PS2 version's
+  EA Sports movie and intro from that disc, its folder, an `.iso`, a `.cue` with its `.bin`, or a raw `.bin`, `.img`
+  or `.mdf` (optional, 47 MB). The game then plays them in place of its own: twice the resolution (640x448 against
+  320x240), twice the frame rate (30 against about 15 a second), and 48 kHz sound, in the 4:3 picture.
+- The disc is checked by the SHA-256 of its two movie files; a different or damaged disc makes nothing. The movies
+  are converted once, by our own code, and nothing of the PS2 disc is in this project or its downloads.
+- On the Enhancements screen (Start and Exit): PS2 Movies, on when the files are there. They need the SDL3 sound
+  (on by default). While they are in use, Skip Intro Movie is off by default, so the PS2 intro is seen; Skip EA Sports
+  Movie stays on (turn it off to see the PS2 logo too). Your own choice there wins. Without the files, or on any
+  fault, the game's own movies play.
+
 **Standards catch-up** (Release 6.1, version 0.4.1):
 
 - The template's installer: Repair (mends the game files, keeps your saves and settings), Update (our files only),
@@ -115,23 +146,27 @@ game. No EA code, data or art, and no exe, is included in this project or its do
 - An NBA Live 2001 for Windows disc (or an image of it).
 - The NBA Live Series Center Windows 10 Fix `nbawin.exe`: 3,575,808 bytes, SHA-256
   `9ed40d69e9a75576f69c968714096fdcca81cd0ad4afe5d74bfc8dbfd175f7b9`.
+- Optional, for the PS2 intro movies and 3D crowd: an NBA Live 2001 for PlayStation 2 disc (USA, SLUS-201.02), or an
+  image of it.
 
 ## Install
 
 1. Insert the disc, or have its image (an `.iso`, or a `.cue` with its `.bin`) or a full copy of the disc in
    a folder. An image does not need mounting.
-2. Run `ultnbalive2001-0.4.1-setup.exe`. Choose the disc, the install folder (not in Program Files) and the
-   NLSC `nbawin.exe`.
+2. Run `ultnbalive2001-0.5.0-setup.exe`. Choose the disc, the install folder (not in Program Files) and the
+   NLSC `nbawin.exe`. Optionally choose your NBA Live 2001 PS2 disc (USA) or its image for the PS2 movies and crowd
+   (49 MB).
 3. Press Install. The full game is about 545 MB, and the installer then writes our own files. A log is written to
    `logs\install.log` in the install folder. Press Play, or start the game with `nbawin.exe`.
 
 Run the installer on an install to repair it (missing or damaged files; your saves and settings are kept and backed
-up first), or tick Update to write our files only. Or copy the files of the zip into the game folder.
+up first), or tick Update to write our files only. Or copy the files of the zip into the game folder. To add the
+PS2 movies and crowd to an install later, choose the PS2 disc and press Update.
 
 Command line, for scripted installs:
-`ultnbalive2001-0.4.1-setup.exe /source <disc> /dest <folder> /extra1 <nbawin.exe> [/update] [/silent]`
-(exit code 0 done, 1 bad arguments, 2 not the disc, 3 exe refused, 4 folder problem, 5 copy failed,
-6 not enough space, 8 cancelled).
+`ultnbalive2001-0.5.0-setup.exe /source <disc> /dest <folder> /extra1 <nbawin.exe> [/source2 <PS2 disc>] [/update] [/silent]`
+(exit code 0 done, 1 bad arguments, 2 not the disc, 3 exe or PS2 disc refused, 4 folder problem, 5 copy failed,
+6 not enough space, 8 cancelled). For the PS2 movies and crowd alone on an install: `/update /dest <folder> /source2 <PS2 disc> /silent`.
 
 ## Building
 

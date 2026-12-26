@@ -15,6 +15,7 @@ enum Exit { kDone = 0, kBadArguments = 1, kWrongDisc = 2, kExtraRefused = 3, kBa
 struct Options {
     std::wstring source, dest;
     std::vector<std::wstring> extras;      /* by position in game::kExtras */
+    std::wstring source2;                  /* ULT_SECOND_SOURCE (game.h): a second disc the game converts from; may be empty */
     Mode mode = Mode::New;
     bool music = true;
 };

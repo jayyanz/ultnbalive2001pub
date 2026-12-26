@@ -1,5 +1,7 @@
 /* The installer's window and command line. Portable: nothing is written outside the chosen folder.
- *   /source <drive, folder or image>  /dest <folder>  [/extra1 <file> ...]  [/update] [/nomusic] [/silent]
+ *   /source <drive, folder or image>  /dest <folder>  [/extra1 <file> ...]  [/source2 <drive, folder or image>]
+ *   [/update] [/nomusic] [/silent]
+ * /source2 only where the game has a second source (ULT_SECOND_SOURCE in game.h); with /update it is the only source.
  * /silent runs without a window and returns an Exit code (install.h). */
 #include <game.h>
 #include <commctrl.h>
@@ -11,7 +13,13 @@
 namespace {
 
 const int kExtraCount = (int)game::kExtras.size();
-enum { IdSource = 10, IdDisc, IdFolder, IdImage, IdDest, IdDestBrowse, IdState, IdUpdate, IdRepair, IdMusic, IdProgress, IdLog, IdPlay, IdInstall, IdClose, IdExtra = 100, IdExtraBrowse = 200 };
+enum { IdSource = 10, IdDisc, IdFolder, IdImage, IdDest, IdDestBrowse, IdState, IdUpdate, IdRepair, IdMusic, IdProgress, IdLog, IdPlay, IdInstall, IdClose, IdExtra = 100, IdExtraBrowse = 200,
+       IdSource2 = 300, IdSource2Folder, IdSource2Image };
+#ifdef ULT_SECOND_SOURCE
+constexpr int kSecondRows = 1;
+#else
+constexpr int kSecondRows = 0;
+#endif
 constexpr UINT WmLog = WM_APP + 1, WmProgress = WM_APP + 2, WmDone = WM_APP + 3;
 
 HWND g_wnd;
@@ -118,6 +126,7 @@ void start()
     bool installed = folder_state(o.dest) == Target::Installed;
     o.mode = !installed ? Mode::New : IsDlgButtonChecked(g_wnd, IdUpdate) == BST_CHECKED ? Mode::Update : Mode::Repair;
     o.music = game::kCdMusic && IsDlgButtonChecked(g_wnd, IdMusic) == BST_CHECKED;
+    if (kSecondRows) o.source2 = text_of(IdSource2);
     if (o.mode != Mode::Update && o.source.empty()) { MessageBoxW(g_wnd, L"Choose where the game comes from: your disc, a folder or a disc image.", game::kTitle, MB_ICONINFORMATION); return; }
     if (o.mode != Mode::Update && o.music) {                    /* said before the install starts, not after the copy */
         std::wstring err;
@@ -146,6 +155,10 @@ LRESULT CALLBACK wnd_proc(HWND h, UINT m, WPARAM w, LPARAM l)
         if (id >= IdExtraBrowse && id < IdExtraBrowse + kExtraCount) { const Extra &x = game::kExtras[id - IdExtraBrowse]; browse(IdExtra + id - IdExtraBrowse, x.file, false, x.file, x.file); return 0; }
         switch (id) {
         case IdDisc: find_disc(true); break;
+#ifdef ULT_SECOND_SOURCE
+        case IdSource2Folder: browse(IdSource2, game::kSecondName, true); break;
+        case IdSource2Image: browse(IdSource2, game::kSecondName, false, L"Disc images (*.iso, *.cue, *.bin, *.img, *.mdf)", L"*.iso;*.cue;*.bin;*.img;*.mdf"); break;
+#endif
         case IdFolder: browse(IdSource, L"A copied disc, a mounted image's drive, or a game folder", true); break;
         case IdImage: browse(IdSource, L"Disc image", false, L"Disc images (*.iso, *.cue, *.bin, *.img)", L"*.iso;*.cue;*.bin;*.img"); break;
         case IdDestBrowse: if (browse(IdDest, L"Folder to install to", true)) SetWindowTextW(item(IdDest), resolve_dest(text_of(IdDest)).c_str()); break;
@@ -203,7 +216,7 @@ int run_window(const Options &o)
     wc.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1); wc.lpszClassName = L"ult_setup"; wc.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
     RegisterClassW(&wc);
     const DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
-    const int W = 620, H = 416 + 48 * kExtraCount + (game::kCdMusic ? 26 : 0);
+    const int W = 620, H = 416 + 48 * kExtraCount + 48 * kSecondRows + (game::kCdMusic ? 26 : 0);
     RECT r = { 0, 0, S(W), S(H) };
     AdjustWindowRect(&r, style, FALSE);
     g_wnd = CreateWindowW(wc.lpszClassName, (std::wstring(game::kTitle) + L" setup " + app_version()).c_str(), style, CW_USEDEFAULT, CW_USEDEFAULT, r.right - r.left, r.bottom - r.top, nullptr, nullptr, wc.hInstance, nullptr);
@@ -227,6 +240,12 @@ int run_window(const Options &o)
         add(L"EDIT", p.c_str(), ES_AUTOHSCROLL | WS_TABSTOP, 16, y + 18, 502, 24, IdExtra + i);
         add(L"BUTTON", L"Browse...", WS_TABSTOP, 526, y + 17, 78, 26, IdExtraBrowse + i); y += 48;
     }
+#ifdef ULT_SECOND_SOURCE
+    add(L"STATIC", game::kSecondLabel, 0, 16, y, 588, 18, 0);
+    add(L"EDIT", o.source2.c_str(), ES_AUTOHSCROLL | WS_TABSTOP, 16, y + 18, 416, 24, IdSource2);
+    add(L"BUTTON", L"Folder...", WS_TABSTOP, 440, y + 17, 78, 26, IdSource2Folder);
+    add(L"BUTTON", L"Image...", WS_TABSTOP, 526, y + 17, 78, 26, IdSource2Image); y += 48;
+#endif
     add(L"STATIC", L"Install to:", 0, 16, y, 588, 18, 0); y += 20;
     std::wstring dest = !o.dest.empty() ? o.dest : folder_state(dir) == Target::Installed ? dir : std::wstring(L"C:\\Games\\") + game::kTitle;
     add(L"EDIT", dest.c_str(), ES_AUTOHSCROLL | WS_TABSTOP, 16, y, 502, 24, IdDest);
@@ -270,6 +289,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int)
         auto next = [&] { return i + 1 < argc ? std::wstring(argv[++i]) : std::wstring(); };
         if (a == L"/source") o.source = next();
         else if (a == L"/dest") o.dest = next();
+        else if (a == L"/source2") o.source2 = next();
         else if (a == L"/nomusic") o.music = false;
         else if (a == L"/update") update = true;
         else if (a == L"/silent") silent = true;

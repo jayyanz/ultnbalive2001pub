@@ -32,19 +32,40 @@
 ;                  (made for 640x480)
 ; DittyFix=1        original-game fault fixed: a crash going into a match when the organ stings were not set up; 0 = as the original
 ; DeviceInfoFix=1   original-game fault fixed: poor motion in a match, the game asked Windows to describe its input devices every frame; 0 = original
+; TeamMemory=1      original-game fault fixed: the exhibition team screen always went back to Pacers at Lakers; now it
+;                  keeps the last teams chosen, also after a restart (kept as ExhibitionTeams=); 0 = original
 ; CpuSpeedFix=1     original-game fault fixed: intro movie with every other line dark on processors of 2.15 GHz and up; 0 = original
 ; FocusFix=1        Alt+Tab and the Windows key work: the game no longer swallows them or pulls itself back to the front; 0 = original
 ; BlockWinKey=1     the Windows keys do nothing while the game is in front; 0 = they open the Start menu (needs FocusFix=1)
 ; ControllerFix=1   only game controllers that are plugged in are given to the game (Windows lists old and absent ones too); 0 = original
 ; CrashReport=1     if the game crashes, logs\<session>\crash.txt says where; 0 = off
 ; SkipEaMovie=1     0 = the EA Sports movie at the start is played (on by default since 0.4.0)
-; SkipIntroMovie=1  0 = the intro movie is played
+; SkipIntroMovie=1  0 = the intro movie is played. With the PS2 movies in use ([movies]) the default is 0
 ; SkipLegal=1       0 = the legal screen stays five seconds, as the original; with 1 only while the game loads.
 ; SkipLogos=1       SkipLogos and SkipTitle the same for the team logos and
 ; SkipTitle=1       the title screen
 ; SkipQuitQuestion=0   1 = leaving from the main menu does not ask first
 ; PauseWhenAway=1   while another program is in front the game is quiet as well as stopped; 0 = as the original (the
 ;                  picture waits, the sound plays on)
+
+[movies]
+; Ps2Movies=1      the EA Sports movie and the intro from your own NBA Live 2001 PS2 disc (USA), sharper and with
+;                  better sound, when the installer's PS2 movies step has made ps2movies\ (47 MB); needs [sound]
+;                  Sdl=1. 0 = the game's own movies. The start-up skips still apply: [core] SkipIntroMovie is off by default
+;                  while they are in use (a value set here or on the Enhancements screen wins); SkipEaMovie stays on
+; Verify=0         Debug build: check the PS2 movie files' SHA-256 at every start
+
+[crowd]
+; Ps2Crowd=1       the PS2's 3D crowd in the lower stands, on the PS2's chairs, with the PS2's officials at the
+;                  scorer's table, when the installer's PS2 step has made ps2crowd\ps2crowd.bin from your own NBA Live
+;                  2001 PS2 disc (USA). In the arenas with crowd rows (not the street court); the upper stands keep the
+;                  game's own crowd, which its crowd detail setting still drives. 0 = the game's own crowd everywhere.
+;                  Takes effect at once, in a match too
+; BrightPct=160    how bright the 3D people are, in per cent (the PS2's own blend is 100); at once
+; AnimSpeedPct=100 how fast they move, in per cent (100 = the PS2's speed); next start
+; MoodSteps=1      when they clap, cheer and stand: 1 = with the game's own sprite crowd, 0 = the PS2's later steps
+; FollowLight=1    they dim and tint with the arena's lights (the starting line-ups); 0 = always fully lit
+; Verify=0         Debug build: check the crowd file's SHA-256 at every start
 
 [sound]
 ; Sdl=1            sound through SDL3 (SDL3.dll in the game folder); 0 = the game's own DirectSound

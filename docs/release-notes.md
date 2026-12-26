@@ -3,6 +3,80 @@
 Owned by the development chat. One section per release, written as the work is done and checked again at the
 release candidate. Every change is listed, original-game faults fixed included (decisions P5).
 
+## Version 0.5.0: PS2 intro movies (Release 8.1), PS2 3D crowd (Release 8.3), exhibition teams kept
+
+Status: finalised on 26 Dec 2026 (build 20261226.2130, final candidate 6). Tested on a desktop (3840x2160) with
+candidate 5: every test passed; candidate 6 changes one log line and was checked in Wine only. Not tested: the Windows
+11 handheld (not available). With the crowd on, the desktop held the 60 cap (median 16.67 ms a frame, 99% under
+17.5 ms; the crowd 1.7 to 2.7 ms).
+
+| Package (in `Builds\Setup`, `Main` and `Debug 0.5.0 (20261226.2130)\`) | SHA-256 |
+|---|---|
+| `ultnbalive2001-0.5.0-setup.exe` | `42e3ff76f3da9eedeedf6fd9e951f83746e88174de97e0428abfeac639bc9826` |
+| `ultnbalive2001-0.5.0.zip` | `ac15f95af3e20c4b3fe3b5e77f70e0a332afe733303fe9694b497b530ef323fc` |
+| `ultnbalive2001-0.5.0-debug.zip` | `4d062dad6fa2eac317e5b97dfb680ace0f58df79abd7d386c4e0e5e2e7ad4893` |
+
+The installer carries the zip's files and writes them after the disc, so a fresh install needs only the installer.
+To update an install, run the installer on the game folder with Update (it can add the PS2 movies and crowd then),
+or unzip `ultnbalive2001-0.5.0.zip` into it.
+
+### New and changed
+
+- **PS2 intro movies** from the player's own NBA Live 2001 PS2 disc (USA, SLUS-201.02): the EA Sports logo and the
+  intro in place of the PC's, at 640x448 and 30 (logo) or 29.97 (intro) pictures a second, with 48 kHz stereo sound
+  (the PC's are 320x240, about 15 a second, 22 kHz). Shown in the 4:3 picture, stretched as a TV showed them, with no
+  CRT filter or 2D scaling. The pictures follow the sound's clock. The skip rules are the game's own: the EA logo
+  cannot be skipped, the intro ends on a key, a pad button (pad extras) or Alt+Tab, as the original.
+  `[movies] Ps2Movies=1` (on when the files are there; Enhancements, Start and Exit: PS2 Movies); they need
+  `[sound] Sdl=1`. Without the files, with Ps2Movies=0, with Sdl=0, or on any fault before the first picture, the
+  game's own movie plays and `logs\<session>\core.log` says why. While they are in use, `[core] SkipIntroMovie`
+  defaults to 0 so the PS2 intro is seen (a value set in the ini or on the Enhancements screen wins; `SkipEaMovie`
+  stays on by default).
+- **Our own MPEG-2 decoder** (CC0, the subset the two movies use), written for this project; anything outside that
+  subset is refused and the game's own movie plays.
+- **Installer:** an optional PS2 movies step: your PS2 disc, its folder, an `.iso`, a `.cue` with its `.bin`, or a
+  raw `.bin`, `.img` or `.mdf` (2048, 2352 or 2448-byte sectors). The SHA-256 of its two movie files decides; the
+  outputs (`ps2movies\intro.m2v`, `intro.wav`, `ealogo.m2v`, `ealogo.wav`, 47 MB) are checked against their own
+  SHA-256 before they are kept, and `ps2movies\ps2movies.ini` is written last. A wrong or damaged disc makes nothing
+  and says why. Also with Update, so the movies can be added to an install later; command line `/source2 <disc>`.
+  The step is the template installer's new optional second source.
+- `install.log` has the game's own lines too (the PS2 movies step).
+- **PS2 3D crowd** (Release 8.3) from the same PS2 disc: the PS2's 3D people in the lower stands of the arenas with
+  crowd rows (the modern arena, the All-Star game, the historic arena; not One on One's street court), sitting on the
+  PS2's chairs in each team's colours, with the PS2's officials at the scorer's table in place of the PC's flat
+  cards. The PC's sprite rows where they sit are taken away; the upper stands keep the game's sprite crowd, which the
+  game's crowd detail setting still drives. Moved onto the PC's sections and corners, turned towards centre court as
+  the PS2 turns them, two more corner rows than the PS2 has. They animate by the PS2's own rules (64 players, the
+  PS2's speed at 30 steps a second, mixed clips), clap, cheer and stand with the game's own crowd noise at the PC
+  sprite crowd's steps, shade row by row like the sprites behind them, and dim and tint with the arena's lights in
+  the starting line-ups. Drawn after the arena, so in play, replays and cut-scenes. `[crowd] Ps2Crowd=1` (on when
+  the file is there; Enhancements, Start and Exit: PS2 3D Crowd, and PS2 Crowd Brightness, both at once, in a match
+  too: turned off, the PC's sprite rows come back as they were). Without the file, with
+  Ps2Crowd=0, in a safe start, or on any fault in the file or the game's code, nothing is changed and the game draws
+  its own crowd; `logs\<session>\core.log` says why.
+- **Installer:** the PS2 step makes the crowd too (`ps2crowd\ps2crowd.bin`, 1.8 MB) from seven files of the disc,
+  each checked by its SHA-256, by our own code (the people's shapes are worked out from the PS2's drawing program on
+  the disc). The file is checked against its own SHA-256 before it is kept. The movies and the crowd are made each
+  on its own: a missing or different file skips that one, with the reason, and the other is still made.
+- **Original-game fault fixed: exhibition teams kept.** The game always went back to Pacers against Lakers on the
+  exhibition team screen. The last teams chosen are now kept, through a match and from one start to the next
+  (`[core] TeamMemory=1`; 0 = as the original). Saved to `[core] ExhibitionTeams`.
+
+### Settings
+
+| Setting | Default | |
+|---|---|---|
+| `[movies] Ps2Movies` | 1 | the PS2 movies when the installer has made them; 0 = the game's own |
+| `[movies] Verify` | 0 | Debug build: check the PS2 movie files' SHA-256 at every start |
+| `[core] SkipIntroMovie` | 1; 0 while the PS2 movies are in use | a value set wins |
+| `[crowd] Ps2Crowd` | 1 | the PS2 3D crowd when the installer has made it; 0 = the game's own crowd |
+| `[crowd] BrightPct` | 160 | how bright the 3D people are (100 = the PS2's own blend) |
+| `[crowd] AnimSpeedPct` | 100 | how fast they move (100 = the PS2's speed) |
+| `[crowd] MoodSteps` | 1 | when they clap, cheer and stand: 1 = with the PC sprite crowd, 0 = the PS2's later steps |
+| `[crowd] FollowLight` | 1 | they dim and tint with the arena's lights; 0 = always fully lit |
+| `[crowd] Verify` | 0 | Debug build: check the crowd file's SHA-256 at every start |
+| `[core] TeamMemory` | 1 | the exhibition teams are kept; 0 = Pacers against Lakers every time, as the original |
+
 ## Release 6.1: standards catch-up (version 0.4.1)
 
 Status: finalised on 10 Dec 2026 (build 20261210.2100). Tested on a desktop (3840x2160, 120 Hz) and a Windows 11 handheld (1920x1080)

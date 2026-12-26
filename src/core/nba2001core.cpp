@@ -50,6 +50,7 @@
 #include "nba2001_link.h"
 #include "nba2001_sha256.h"
 #include "nba2001_exe.h"
+#include "mpeg2dec.h"                      /* the PS2 movies' decoder (movies.inc) */
 
 namespace nba2001 {
 namespace core {
@@ -420,6 +421,36 @@ static int patch_call(uint32_t addr, const BYTE *expect, void *target, const cha
  * a match (seen in the Wine harness, which has no sound device).
  * Fix: the constructor also sets up the play list. [core] DittyFix=0 gives the original back.
  */
+/*
+ * Original-game fault: the exhibition teams are forgotten. The team screen keeps its pick in the exhibition set-up
+ * object (+0x1C8 and +0x1CC, written back by 0x59AA30 when the screen closes), but choosing Exhibition from the main
+ * menu throws that object away and makes a new one (0x4E9D90), whose constructor (0x4F1060) sets both teams to -1;
+ * the team screen (0x59A710) then falls back to its defaults, Pacers and Lakers.
+ * Fix: the teams written back are kept (and saved as [core] ExhibitionTeams, so they last to the next start too) and
+ * put into every new set-up object. [core] TeamMemory=0 gives the original back.
+ */
+static bool ini_save(const char *section, const char *key, const char *value);
+static int g_team_a = -1, g_team_b = -1;                  /* the set-up object's +0x1C8, +0x1CC */
+static void *__fastcall fix_team_setup_ctor(void *self)
+{
+    void *r = ((void *(__fastcall *)(void *))0x004F1060)(self);
+    if (r && g_team_a >= 0 && g_team_b >= 0) {
+        *(int *)((BYTE *)r + 0x1C8) = g_team_a;
+        *(int *)((BYTE *)r + 0x1CC) = g_team_b;
+        g_log.line("teams: exhibition set up with the last teams chosen (%d, %d)", g_team_a, g_team_b);
+    }
+    return r;
+}
+static void __fastcall fix_team_written(void *screen)
+{
+    ((void (__fastcall *)(void *))0x0059AA30)(screen);    /* the game writes the pick into the set-up object */
+    int a = *(int *)((BYTE *)screen + 0x6C), b = *(int *)((BYTE *)screen + 0x70);
+    if (a < 0 || b < 0 || a > 63 || b > 63 || (a == g_team_a && b == g_team_b)) return;
+    g_team_a = a; g_team_b = b;
+    char v[24];
+    _snprintf(v, sizeof v, "%d,%d", a, b);
+    ini_save("core", "ExhibitionTeams", v);
+}
 static void *__fastcall fix_ditty_ctor(void *self)
 {
     *(int *)0x007CA6F8 = 1;                                   /* what the original constructor does */
@@ -749,6 +780,24 @@ static void fixes_setup(HMODULE exe)
 {
     static const BYTE ditty[5] = { 0xE8, 0xC2, 0xFF, 0xFF, 0xFF };      /* 0x4929B9: call 0x492980 */
     if (g_settings.get_int("DittyFix", 1)) patch_call(0x004929B9, ditty, (void *)fix_ditty_ctor, "ditty play list set up with its object (DittyFix)");
+    if (g_settings.get_int("TeamMemory", 1)) {
+        static const BYTE ctor[] = { 0xE8, 0xAD, 0x72, 0x00, 0x00 };
+        static const BYTE w1[] = { 0xE8, 0xB8, 0xFF, 0xFF, 0xFF }, w2[] = { 0xE8, 0x36, 0xFE, 0xFF, 0xFF }, w3[] = { 0xE8, 0x1F, 0xFE, 0xFF, 0xFF };
+        char t[32];
+        g_settings.get_text("ExhibitionTeams", "", t, sizeof t);
+        int a = -1, b = -1;
+        {   /* "a,b"; no sscanf: MinGW's brings in more of msvcrt and an export of its own */
+            char *e1, *e2;
+            long x = strtol(t, &e1, 10), y = e1 != t && *e1 == ',' ? strtol(e1 + 1, &e2, 10) : 0;
+            if (e1 != t && *e1 == ',' && e2 != e1 + 1) { a = (int)x; b = (int)y; }
+        }
+        if (a >= 0 && b >= 0 && a <= 63 && b <= 63) { g_team_a = a; g_team_b = b; }
+        if (patch_call(0x004E9DAE, ctor, (void *)fix_team_setup_ctor, "exhibition teams kept when the mode starts again (TeamMemory)")) {
+            patch_call(0x0059AA73, w1, (void *)fix_team_written, "exhibition teams noted when the team screen closes, 1");
+            patch_call(0x0059ABF5, w2, (void *)fix_team_written, "exhibition teams noted when the team screen closes, 2");
+            patch_call(0x0059AC0C, w3, (void *)fix_team_written, "exhibition teams noted when the team screen closes, 3");
+        }
+    }
     /*
      * Original-game fault: the processor speed. The game times the processor for a second at start-up
      * (0x5C46B0, 0x5C4B00) and keeps the result in Hz in a signed 32-bit number (0x727A78): any processor
@@ -2031,6 +2080,9 @@ static void crash_setup(HMODULE exe)
 
 #include "menu.inc"
 
+#include "movies.inc"
+#include "crowd.inc"
+
 /* The exe's start-up arguments ([loader] Args, in front of its own), and its exit code for the log. */
 static char g_command_line[2048];
 static void (WINAPI *o_ExitProcess)(UINT);
@@ -2101,6 +2153,8 @@ static void start(void)
     if (kind == exe::Nlsc) sound_install(exe);
     if (kind == exe::Nlsc) rumble_hooks();
     if (kind == exe::Nlsc) menu_setup();
+    if (kind == exe::Nlsc) movies_setup();
+    if (kind == exe::Nlsc) crowd_setup();
     g_log.line("core ready%s", kit_safe_start() ? "; SAFE START: every enhancement at its original value for this run" : "");
 }
 

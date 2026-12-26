@@ -35,6 +35,15 @@ public:
     void (__cdecl *DestroyAudioStream)(SDL_AudioStream *);
     SDL_AudioDeviceID (__cdecl *GetAudioStreamDevice)(SDL_AudioStream *);
     bool (__cdecl *GetAudioDeviceFormat)(SDL_AudioDeviceID, SDL_AudioSpec *, int *);
+    /* a second stream on the same device, for the PS2 movies (Release 8.1); NULL if this SDL3 lacks them */
+    SDL_AudioStream *(__cdecl *CreateAudioStream)(const SDL_AudioSpec *, const SDL_AudioSpec *);
+    bool (__cdecl *BindAudioStream)(SDL_AudioDeviceID, SDL_AudioStream *);
+    void (__cdecl *UnbindAudioStream)(SDL_AudioStream *);
+    bool (__cdecl *ClearAudioStream)(SDL_AudioStream *);
+    bool (__cdecl *FlushAudioStream)(SDL_AudioStream *);
+    SDL_AudioDeviceID (__cdecl *OpenAudioDevice)(SDL_AudioDeviceID, const SDL_AudioSpec *);
+    void (__cdecl *CloseAudioDevice)(SDL_AudioDeviceID);
+    bool (__cdecl *ResumeAudioDevice)(SDL_AudioDeviceID);
 
     /* game pads (load_pads) */
     void (__cdecl *UpdateGamepads)(void);
@@ -89,6 +98,12 @@ public:
             !get(&PutAudioStreamData, "SDL_PutAudioStreamData") || !get(&GetAudioStreamQueued, "SDL_GetAudioStreamQueued") ||
             !get(&DestroyAudioStream, "SDL_DestroyAudioStream") || !get(&GetAudioStreamDevice, "SDL_GetAudioStreamDevice") ||
             !get(&GetAudioDeviceFormat, "SDL_GetAudioDeviceFormat")) { dll_ = NULL; return false; }
+        if (!get(&CreateAudioStream, "SDL_CreateAudioStream") || !get(&BindAudioStream, "SDL_BindAudioStream") ||
+            !get(&UnbindAudioStream, "SDL_UnbindAudioStream") || !get(&ClearAudioStream, "SDL_ClearAudioStream") ||
+            !get(&FlushAudioStream, "SDL_FlushAudioStream") ||
+            !get(&OpenAudioDevice, "SDL_OpenAudioDevice") || !get(&CloseAudioDevice, "SDL_CloseAudioDevice") ||
+            !get(&ResumeAudioDevice, "SDL_ResumeAudioDevice"))
+            CreateAudioStream = NULL;                     /* no second stream: the PS2 movies give way to the game's own */
         SetHint("SDL_APP_NAME", "NBA Live 2001");
         g_log.line("SDL3: %s loaded (%s)", path, GetVersionText());
         return true;

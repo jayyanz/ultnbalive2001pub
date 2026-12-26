@@ -63,6 +63,9 @@ static const MenuOption kMenu[] = {
     { 2, "core", "PauseWhenAway", "1", "Pause When in Background", kLive, 0, MENU_ONOFF },
     { 3, "core", "SkipEaMovie", "1", "Skip EA Sports Movie", kNextStart, 0, MENU_ONOFF },
     { 3, "core", "SkipIntroMovie", "1", "Skip Intro Movie", kNextStart, 0, MENU_ONOFF },
+    { 3, "movies", "Ps2Movies", "1", "PS2 Movies (Your PS2 Disc)", kNextStart, 0, MENU_ONOFF },
+    { 3, "crowd", "Ps2Crowd", "1", "PS2 3D Crowd (Your PS2 Disc)", kLive, 0, MENU_ONOFF },
+    { 3, "crowd", "BrightPct", "160", "PS2 Crowd Brightness", kLive, 10, {} },
     { 3, "core", "SkipLegal", "1", "Shorten Legal Screen", kNextStart, 0, MENU_ONOFF },
     { 3, "core", "SkipLogos", "1", "Shorten Team Logos Screen", kNextStart, 0, MENU_ONOFF },
     { 3, "core", "SkipTitle", "1", "Shorten Title Screen", kNextStart, 0, MENU_ONOFF },
@@ -114,7 +117,7 @@ static const struct { const char *key, *orig; } kMenuOrig[] = {
     { "RenderScale", "100" }, { "Msaa", "0" }, { "Anisotropy", "0" }, { "Trilinear", "0" }, { "MipMaps", "1" }, { "DepthBits", "16" },
     { "DistanceDetail", "original" }, { "FullResHeld", "0" }, { "Fxaa", "0" }, { "Deband", "0" }, { "Sharpen", "0" }, { "Look16", "off" },
     { "Rumble", "0" }, { "DeadZone", "0" }, { "Extras", "0" }, { "RumbleStrength", "100" }, { "ControllerDb", "0" }, { "PauseWhenAway", "0" },
-    { "SkipEaMovie", "0" }, { "SkipIntroMovie", "0" }, { "SkipLegal", "0" }, { "SkipLogos", "0" }, { "SkipTitle", "0" }, { "SkipQuitQuestion", "0" },
+    { "SkipEaMovie", "0" }, { "SkipIntroMovie", "0" }, { "Ps2Movies", "0" }, { "Ps2Crowd", "0" }, { "SkipLegal", "0" }, { "SkipLogos", "0" }, { "SkipTitle", "0" }, { "SkipQuitQuestion", "0" },
 };
 static const char *menu_orig(const MenuOption &o)              /* NULL: the presets leave it alone */
 {
@@ -122,6 +125,11 @@ static const char *menu_orig(const MenuOption &o)              /* NULL: the pres
     return NULL;
 }
 static bool menu_is_preset(const MenuOption &o) { return !o.section[0]; }
+static const char *skip_default(const char *key);         /* movies.inc */
+static bool crowd_file_there(void);                       /* crowd.inc */
+static void crowd_apply(void);                            /* crowd.inc */
+/* a setting's default (the Enhanced preset): its table value, except SkipIntroMovie with the PS2 movies (Q1 (b)) */
+static const char *menu_def(const MenuOption &o) { return !strcmp(o.key, "SkipIntroMovie") ? skip_default(o.key) : o.def; }
 static void menu_value(const MenuOption &o, char *out, int cap);
 /* which preset the settings now are: "original", "enhanced" or "custom" */
 static const char *menu_preset_now(void)
@@ -133,7 +141,7 @@ static const char *menu_preset_now(void)
         if (menu_is_preset(kMenu[i]) || !ov) continue;
         menu_value(kMenu[i], v, sizeof v);
         if (_stricmp(v, ov)) orig = 0;
-        if (_stricmp(v, kMenu[i].def)) enh = 0;
+        if (_stricmp(v, menu_def(kMenu[i]))) enh = 0;
     }
     return orig ? "original" : enh ? "enhanced" : "custom";
 }
@@ -143,7 +151,8 @@ static void menu_value(const MenuOption &o, char *out, int cap)
     if (menu_is_preset(o)) { _snprintf(out, cap, "%s", menu_preset_now()); out[cap - 1] = 0; return; }
     IniSection ini;
     ini.init(g_exe_dir, o.section);
-    ini.get_text(o.key, o.def, out, cap);
+    ini.get_text(o.key, menu_def(o), out, cap);
+    if (!out[0]) { _snprintf(out, cap, "%s", menu_def(o)); out[cap - 1] = 0; }   /* "Key=" with nothing: the default, as the core reads it */
     if (!strcmp(o.key, "CRT") && !_stricmp(out, "auto")) strcpy(out, "standard");       /* its name until 0.3.0 */
     if (!strcmp(o.key, "CRTResolution") && out[0] >= '0' && out[0] <= '9') strcpy(out, out[0] == '2' ? "ld" : out[0] == '4' ? "sd" : out[0] == '7' ? "hd" : "fullhd");       /* 240p, 480p, 960p: this version's first builds */
 }
@@ -217,6 +226,7 @@ static void menu_layout(MenuScreen *s)
         int x, y;
         s->label[i] = s->control[i] = -1;
         if (match && o.when != kLive) continue;
+        if (!strcmp(o.section, "crowd") && !crowd_file_there()) continue;   /* the PS2 crowd's rows only with its file */
         x = place[o.page] & 1 ? 357 : 109; y = 122 + (place[o.page] >> 1) * 48;
         place[o.page]++;
         s->label[i] = t.words("NBALABELTEXT", x - 4, y, 235, 19, o.label, "STD SMALL", "", "Background White");
@@ -315,7 +325,7 @@ static void menu_watch(MenuScreen *s)
         if (which) {
             s->quiet = 1;
             for (i = 0; i < kMenuN; i++) if (!menu_is_preset(kMenu[i]) && menu_orig(kMenu[i])) {
-                menu_put(s, i, which == 1 ? menu_orig(kMenu[i]) : kMenu[i].def);
+                menu_put(s, i, which == 1 ? menu_orig(kMenu[i]) : menu_def(kMenu[i]));
                 s->seen[i] = menu_place(s, i);
             }
             s->quiet = 0;
@@ -335,8 +345,8 @@ static void menu_watch(MenuScreen *s)
         else if (k < s->choices[i]) strcpy(v, s->value[i][k]);
         else continue;
         v[sizeof v - 1] = 0;
-        if (kMenu[i].step) { if (atoi(v) != (atoi(ov) + kMenu[i].step / 2) / kMenu[i].step * kMenu[i].step) orig = 0; if (atoi(v) != (atoi(kMenu[i].def) + kMenu[i].step / 2) / kMenu[i].step * kMenu[i].step) enh = 0; }
-        else { if (_stricmp(v, ov)) orig = 0; if (_stricmp(v, kMenu[i].def)) enh = 0; }
+        if (kMenu[i].step) { if (atoi(v) != (atoi(ov) + kMenu[i].step / 2) / kMenu[i].step * kMenu[i].step) orig = 0; if (atoi(v) != (atoi(menu_def(kMenu[i])) + kMenu[i].step / 2) / kMenu[i].step * kMenu[i].step) enh = 0; }
+        else { if (_stricmp(v, ov)) orig = 0; if (_stricmp(v, menu_def(kMenu[i]))) enh = 0; }
     }
     for (i = 0; i < kMenuN; i++) if (menu_is_preset(kMenu[i]) && s->control[i] >= 0) {
         s->quiet = 1;
@@ -403,6 +413,7 @@ static void settings_apply(void)
     g_settings.get_text("DistanceDetail", "full", t, sizeof t);
     g_lod_mode = !_stricmp(t, "original") ? 0 : !_stricmp(t, "auto") ? 1 : 2;
     g_pads.reload();
+    crowd_apply();
     InterlockedIncrement(&g_link.settings_count);
 }
 
@@ -423,7 +434,7 @@ static int menu_keep(MenuScreen *s)
         if (menu_is_preset(o)) continue;
         if (preset && menu_orig(o)) {                                  /* the preset sets it, whatever its picker shows */
             menu_value(o, s->was[i], sizeof s->was[i]);
-            strcpy(v, preset == 1 ? menu_orig(o) : o.def);
+            strcpy(v, preset == 1 ? menu_orig(o) : menu_def(o));
             if (!_stricmp(v, s->was[i])) continue;
             if (!ini_save(o.section, o.key, v)) { failed = 1; continue; }
             strcpy(s->was[i], v);

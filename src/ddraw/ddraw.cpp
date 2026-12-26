@@ -627,9 +627,19 @@ static void frame_display(LONGLONG *v)
     }
 }
 
+/* Release 8.3, the PS2 crowd: adding up the diffuse colour of the game's textured 3D vertices, frame by frame */
+static double g_meter_sum[3], g_meter_n;
+static float g_frame_light[4];              /* the last whole frame's mean lit colour (textured 3D draws) and vertices */
+static void meter_frame(void)              /* at each Flip */
+{
+    for (int k = 0; k < 3; k++) g_frame_light[k] = g_meter_n > 0 ? (float)(g_meter_sum[k] / g_meter_n) : 0.0f;
+    g_frame_light[3] = (float)g_meter_n;
+    g_meter_sum[0] = g_meter_sum[1] = g_meter_sum[2] = g_meter_n = 0;
+}
 static HRESULT WINAPI sf_Flip(face *f, face *target, DWORD flags)
 {
     CallTimer tm_(T_FLIP);
+    if (g_core && g_core->crowd) meter_frame();
     surf *s = (surf *)f->obj;
     BYTE *m;
     (void)target; (void)flags;
@@ -871,6 +881,14 @@ static HRESULT WINAPI dv_Clear(face *f, DWORD count, D3DRECT *rects, DWORD flags
 static HRESULT WINAPI dv_SetRenderState(face *f, DWORD state, DWORD value)
 {
     (void)f;
+#if NBA2001_DEBUG
+    if (state == D3DRENDERSTATE_ZBIAS || state == D3DRENDERSTATE_ZFUNC || state == D3DRENDERSTATE_ZENABLE || state == D3DRENDERSTATE_ZWRITEENABLE) {
+        static DWORD seen[64][2]; static int n;                  /* each value once: which depth states the game uses */
+        int k = 0;
+        while (k < n && (seen[k][0] != state || seen[k][1] != value)) k++;
+        if (k == n && n < 64) { seen[n][0] = state; seen[n][1] = value; n++; g_log.line("depth: the game sets state %lu to %lu", (unsigned long)state, (unsigned long)value); }
+    }
+#endif
     if (state < 256 && g_renderer.st_.rs[state] != value) {
         g_renderer.st_.rs[state] = value;
         if (state == D3DRENDERSTATE_ALPHABLENDENABLE || state == D3DRENDERSTATE_SRCBLEND || state == D3DRENDERSTATE_DESTBLEND) g_renderer.st_.blend_dirty = 1;
@@ -898,6 +916,7 @@ static HRESULT WINAPI dv_SetTexture(face *f, DWORD stage, face *tex)
     return D3D_OK;
 }
 
+static surf *g_crowd_back;                 /* Release 8.3, the PS2 crowd: the back buffer the game draws to */
 static HRESULT WINAPI dv_DrawIndexedPrimitive(face *f, DWORD type, DWORD fvf, void *verts, DWORD nverts, WORD *idx, DWORD nidx, DWORD flags)
 {
     CallTimer tm_(T_DRAW);
@@ -908,6 +927,15 @@ static HRESULT WINAPI dv_DrawIndexedPrimitive(face *f, DWORD type, DWORD fvf, vo
         return D3D_OK;
     }
     if (!is_back(((devobj *)f->obj)->target)) return D3D_OK;
+    g_crowd_back = ((devobj *)f->obj)->target;
+    if (g_core && g_core->crowd && g_renderer.st_.tex[0] && g_renderer.st_.rs[D3DRENDERSTATE_ZENABLE]) {   /* textured 3D draws, every frame */
+        const BYTE *v = (const BYTE *)verts;
+        for (DWORD i = 0; i < nverts; i++) {
+            DWORD c = *(const DWORD *)(v + i * 32 + 16);
+            g_meter_sum[0] += (c >> 16) & 255; g_meter_sum[1] += (c >> 8) & 255; g_meter_sum[2] += c & 255;
+        }
+        g_meter_n += nverts;
+    }
     g_renderer.draw(((devobj *)f->obj)->target, verts, nverts, idx, nidx);
     return D3D_OK;
 }
@@ -1027,9 +1055,25 @@ HRESULT WINAPI DW_DirectDrawCreate(GUID *guid, void **out, IUnknown *outer)
     return DD_OK;
 }
 
+static void __cdecl link_crowd_tl(const void *v, DWORD n, const WORD *idx, DWORD ni, int tex) { if (g_crowd_back) g_renderer.crowd_tl(g_crowd_back, v, n, idx, ni, tex); }
+static int __cdecl link_crowd_tex(const void *bgra, int w, int h) { return g_renderer.crowd_tex(bgra, w, h); }
+static void __cdecl link_light_meter(float *out) { if (out) for (int k = 0; k < 4; k++) out[k] = g_frame_light[k]; }
+static int __cdecl link_movie_begin(DWORD w, DWORD h) { return g_renderer.movie_begin(w, h); }
+static void __cdecl link_movie_frame(const BYTE *y, const BYTE *u, const BYTE *v, int ys, int cs) { g_renderer.movie_frame(y, u, v, ys, cs); }
+static void __cdecl link_movie_end(void) { g_renderer.movie_end(); }
+
 HRESULT WINAPI DW_DirectDrawCreateEx(GUID *guid, void **out, REFIID iid, IUnknown *outer)
 {
     ddobj *d = dd_new();
+    if (!g_core) g_core = nba2001::core_link_find();
+    if (g_core && g_core->size >= sizeof(nba2001::CoreLink) && !g_core->movie_begin) {   /* the PS2 movies (Release 8.1) */
+        g_core->movie_frame = link_movie_frame;
+        g_core->movie_end = link_movie_end;
+        g_core->movie_begin = link_movie_begin;
+        g_core->crowd_tl = link_crowd_tl;
+        g_core->crowd_tex = link_crowd_tex;
+        g_core->light_meter = link_light_meter;
+    }
     (void)guid; (void)iid; (void)outer;
     if (!out) return DDERR_INVALIDPARAMS;
     if (!d) return DDERR_OUTOFMEMORY;
