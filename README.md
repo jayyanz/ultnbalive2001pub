@@ -1,151 +1,143 @@
 # ultnbalive2001: NBA Live 2001 (PC) on modern Windows
 
-NBA Live 2001 for Windows (February 2001) was built for Windows 95/98/ME and DirectX 7, and its disc
-is protected with SafeDisc 2, which Windows 10 and 11 cannot run. This project keeps the game playable on
-current PCs without changing any of its files: an installer copies the game from your own disc, and a
-set of DLLs sit next to the game and fix it in memory as it runs. You start the game with its own `nbawin.exe`.
+**NBA Live 2001, the way you remember it, on Windows 10 and 11. Sharper, smoother, wider, and with the PlayStation 2
+version's best bits brought across.**
+
+NBA Live 2001 for Windows was built for Windows 98 and DirectX 7, and its disc's copy protection does not run on
+Windows 10 or 11. ultnbalive2001 installs the game from your own disc and fixes it in memory as it runs, with a set of
+DLLs next to the game. None of the game's own files are changed, nothing goes in the registry, and you start the game
+with its own `nbawin.exe`.
 
 ![A match in widescreen at 1920x1080](media/screenshots/2-play-wide-enhanced.jpg)
 
 | Original | Enhanced |
 |---|---|
 | ![A match as the game drew it, 4:3](media/screenshots/2-play-wide-original.jpg) | ![The same match in widescreen](media/screenshots/2-play-wide-enhanced.jpg) |
-| ![Player introductions as the game drew them, 4:3](media/screenshots/3-play-close-original.jpg) | ![Player introductions in widescreen](media/screenshots/3-play-close-enhanced.jpg) |
+| ![Player introductions as the game drew them, 4:3](media/screenshots/3-play-close-original.jpg) | ![Player introductions in widescreen, with the PS2 crowd](media/screenshots/3-play-close-enhanced.jpg) |
 | ![The main menu](media/screenshots/1-menu.jpg) | ![The Enhancements screen](media/screenshots/4-options.jpg) |
 
-*Screenshots of version 0.4.1 at 1920x1080: Original is the Original preset, Enhanced the defaults.*
+*Original is the Original preset, Enhanced the defaults, at 1920x1080 (versions 0.4.1 and 0.5.0).*
 
-Work in progress. Version 0.1.0 is a beta (preview); version 0.2.0 (Release 3) adds sound, game pads and rumble;
-version 0.3.0 (Releases 4 and 5) adds even motion, widescreen matches and the graphics options; version 0.4.0
-(Release 6) adds the Enhancements screen; version 0.4.1 (Release 6.1) adds the template's installer, VSync and
-variable refresh, the score size, the 16-bit look and presets; version 0.5.0 (Releases 8.1 and 8.3) adds the PS2
-version's intro movies and 3D crowd from your own PS2 disc, and keeps your exhibition teams. So far:
+**Latest: version 0.5.0.** Download it from [Releases](../../releases).
 
-**The installer** (`ultnbalive2001-0.5.0-setup.exe`).
+## Features
 
-- Copies the full game (every component of the original setup) from your disc, a disc image (`.iso`, or
-  `.cue` and `.bin`), or a copy of the disc, into a folder of your choice. Portable: nothing is written to the registry, no
-  DirectX install, no shortcuts.
-- Asks for the NBA Live Series Center "NBA Live 2001 Windows 10 Fix" `nbawin.exe` (the retail exe with
-  SafeDisc removed, for owners of the original disc, from [www.nba-live.com](https://www.nba-live.com)) and
-  checks it by size and SHA-256. The disc's own exe is refused with an explanation.
-- Carries this release's own files (DLLs, settings, licences) and writes them into the game folder
-  after the disc, so one download is a complete install (from 0.3.0).
+### Plays on today's PCs
+- **Windows 10 and 11**, and Wine, Proton and Steam Deck.
+- **One installer** copies the whole game from your disc, an `.iso`, a `.cue` and `.bin`, or a copy of the disc. No
+  mounting, no DirectX install, no registry, no shortcuts. Repair and Update built in.
+- **No disc needed** once it is installed. Portable: move the folder anywhere.
+- **Our own DirectX 7 on Direct3D 11.** No dgVoodoo, no compatibility settings.
 
-**The game on Windows 11 with our own files** (Release 2, beta). Our `dinput.dll` (it starts our fixes from the game's own exe; a launcher up to 0.4.0's first builds),
-a core DLL (`ultnbalive2001_core.dll`) and our own DirectX 7 on Direct3D 11 (`ddraw.dll`, in place
-of dgVoodoo):
+### Widescreen, done properly
+- **True widescreen (Hor+):** the camera sees more of the court and arena at the sides, nothing stretched or
+  cropped. Works at any width: **16:9, 16:10, 21:9 and 32:9** (16:9 tested on PCs at 1080p and 4K; 21:9 and 32:9
+  checked in our Wine test set-up).
+- **Menus stay 4:3** in the middle, so the game's art is never stretched.
+- **Score and clocks at the screen's edges**, or kept in the 4:3 middle as the original, and sized from **50 to 200
+  per cent**.
+- One switch gives the original **4:3** picture back.
 
-- No registry entries and no disc needed once installed.
-- Borderless full screen at the desktop's resolution, 4:3 with black bars, the 3D picture at full resolution;
-  texture detail up to Maximum.
-- Original-game faults fixed: poor motion in a match, the intro movie's dark lines, Alt+Tab, USB devices
-  taken for game controllers (which stopped the keyboard playing a match); the Windows keys are blocked while
-  the game is in front. Frames are held to 60 a second.
-- Screenshot key (Page Down), frame rate display (Ctrl+F11), crash report.
+### Sharp, high-resolution 3D
+- **Your screen's full resolution, up to 4K and beyond.** The game's own resolution menu
+  works too.
+- **Supersampling:** render the 3D at **50 to 400 per cent** and scale it to the screen.
+- **Texture detail up to Maximum**, the game's top setting, which modern graphics cards could not use.
+- **Every player at full detail**, bench players included, however far from the camera.
+- **Texture filtering:** **16x anisotropic** (2x to 16x) and **trilinear**, with the game's own mip levels, so the
+  floor stays sharp and far textures don't shimmer.
+- **Anti-aliasing:** **4x MSAA** by default (2x, 4x or 8x), plus **FXAA** edge smoothing.
+- **Sharpening** (contrast-adaptive, after AMD FidelityFX CAS) and **debanding** of the game's 16-bit textures and fog.
+- **A 32-bit depth buffer** for far surfaces that flicker.
+- **Camera cuts at full resolution**, in place of the game's blurry 256x256 freeze frame.
+- **Menu scaling your way:** smooth, **sharp pixels**, or **integer** (whole multiples of 480 lines, pixel-perfect).
 
-**Sound, game pads and rumble on SDL3** (Release 3, version 0.2.0):
+### Retro looks
+- **CRT filter:** the picture as the lines of a CRT, with crt-hyllian and vga-1080p from DOSBox Staging. Three
+  filters (**standard, sharp, soft**) and four TV types:
+  - **Low Definition:** a 240-line TV, the PS1 look;
+  - **Standard Definition:** 480 lines, the PS2 look;
+  - **High Definition:** 720 lines;
+  - **Full HD:** 1080 lines, like an HD tube or a good monitor.
+  Lines are fitted so every one is equally thick on your screen. Switch it on and off in a match with a pad's right
+  stick button.
+- **The 16-bit 3dfx look:** the game as a **3dfx Voodoo** drew it, in **16-bit colour (5-6-5) with the Voodoo's
+  ordered dither**, at the game's own pixel size at any resolution. Pick **Voodoo 1** (the raw dither), **Voodoo 2**
+  (its 4x1 output filter) or **Voodoo 3** (its 2x2 filter, which smoothed the dither away).
+- Both are off by default; our default is clean 32-bit colour.
 
-- Sound through SDL3 (`SDL3.dll`, shipped in the package). The game also runs with no sound device.
-- Up to four game pads through SDL3 (Xbox, PlayStation and others, USB or Bluetooth), plugged in at any
-  time. The default layout is the PlayStation 2 version's and can be changed on the game's own Configure
-  Controller screen. The keyboard still plays.
-- Rumble on dunks, rim hangs, blocks, knocks and falls, on the pad of the player involved.
-- A pad button skips the intro movies, automatic replays and cut scenes.
-- The installer no longer copies the disc's `autorun` folder.
+### Smooth play
+- **Even motion:** every frame moves the game on by exactly one step.
+- **60 or 120 frames a second**, with VSync, adaptive VSync, and G-Sync or FreeSync.
+- **No stalls** in a match on Windows 10 and 11.
 
-**Even motion, display extras and graphics options** (Releases 4 and 5, version 0.3.0):
+### The PlayStation 2 version's extras, from your own PS2 disc
+- **The PS2 intro movies:** the EA Sports logo and the intro at twice the resolution (640x448), twice the frame rate
+  (30 a second) and 48 kHz sound.
+- **The PS2 3D crowd:** the PS2's 3D fans in the lower stands, on the PS2's chairs in the team's colours, with the
+  PS2's officials at the scorer's table. They clap, cheer and stand with the crowd noise, and dim with the arena
+  lights in the line-ups.
+- Made once by the installer from your NBA Live 2001 PS2 disc (USA). Nothing from the disc is in our downloads.
 
-- Matches fill a wide screen (the view is widened at the sides, nothing stretched); the score and clocks sit
-  at the screen's edges (`WideOverlays=4:3` keeps them in the middle), menus and front end stay 4:3 in the
-  middle. `Widescreen=0` gives 4:3 back.
-- Every player, bench player and referee at full detail at any distance (`DistanceDetail`).
-- The game's own Gamma slider works. The 3D follows the resolution chosen in the game's menu (640x480 there
-  means the screen's size).
-- The game's smaller texture copies are used for far surfaces, as the game asks (less shimmer).
-- The picture the game freezes at a camera cut is kept at full resolution.
-- Anisotropic (16x) and trilinear filtering and 4x MSAA on by default; in `ultnbalive2001.ini` also render
-  scale, a 32-bit depth buffer, edge smoothing, sharpening and debanding of the 3D, sharp or whole-number
-  scaling of the 2D art, and a CRT filter (also switched by a pad's right stick button).
-- Even motion in a match: every frame moves the game on by exactly one step (`StepLock`, on by default).
-- A window instead of full screen (`FullScreen=0`), centred and moved by its title bar.
+### Sound and game pads
+- **Sound through SDL3:** any device, any rate. The game runs even with no sound device.
+- **Up to four game pads:** Xbox, PlayStation and others, USB or Bluetooth, plugged in any time. The PlayStation 2
+  layout by default; change it on the game's own Configure Controller screen. Pads Windows does not know by name
+  work from the community controller database. The keyboard still plays.
+- **Rumble**, which the PC version never had: dunks, rim hangs, blocks, knocks and falls, on the pad of the player
+  involved, as on the PS2.
+- **A pad button skips** the intro movies, automatic replays and cut-scenes.
 
-**Front end** (Release 6, version 0.4.0):
+### Settings in the game
+- **An Enhancements screen** in the game's own look, from the settings icon in the menus and when paused. Every
+  setting without editing a file. Most changes take effect at once.
+- **Presets:** Original (the game as it shipped) and Enhanced (our defaults), one click each.
+- **Start straight into the game:** the start-up movies skipped and the legal, logos and title screens shortened by
+  default; each one can be shown again.
 
-- An Enhancements screen in the game's own look, from the bottom bar's settings icon (in menus and when paused): every setting
-  above without editing the ini. Most changes take effect at once; the rest ask for a restart.
-- The start-up movies and screens and the quit question can be skipped (each a setting, off by default).
-- The CRT filter has a resolution of its own (Low Definition, Standard Definition, High Definition, Full HD), and the pad's CRT switch is remembered.
-- Alt+F4 and closing from the taskbar quit the game.
+### Handy extras
+- **Page Down** for a screenshot (PNG), **Ctrl+F11** for the frame rate, **Alt+Enter** for full screen or a window,
+  **Alt+F4** to quit.
+- **Shift held at start-up** for a safe start: the game as it shipped, for that run only.
+- **Your saves backed up** before a new version first runs. Logs and a crash report in `logs\`.
+- **The screen stays awake** in a match, and the game pauses and goes quiet when you switch away.
 
-**PS2 3D crowd** (Release 8.3, version 0.5.0):
+## Bugs fixed
 
-- From the same PS2 disc, the installer also makes the PS2 version's 3D crowd (1.8 MB, `ps2crowd\ps2crowd.bin`).
-  The PS2's 3D people then sit in the lower stands of the arenas with crowd rows (the team arenas, the All-Star game
-  and the historic arena; not One on One's street court), on the PS2's chairs, with the PS2's officials at the
-  scorer's table. They clap, cheer and stand with the game's own crowd, and dim with the arena's lights in the
-  starting line-ups. The upper stands keep the game's own crowd, which its crowd detail setting still drives.
-- Made by our own code from seven files of the disc, each checked by its SHA-256; nothing of the PS2 disc is in this
-  project or its downloads. If one is missing or different, the crowd is skipped and the movies are still made (and
-  the other way round).
-- On the Enhancements screen (Start and Exit): PS2 3D Crowd (on when the file is there) and PS2 Crowd Brightness,
-  both at once, in a match too. Without the file, or on any fault, the game draws its own crowd.
+Faults in the original game, or ones Windows 10 and 11 bring out, fixed in memory. Each fix has a setting to put the
+original behaviour back.
 
-**Exhibition teams kept** (version 0.5.0): an original-game fault fixed. The exhibition team screen always went back
-to Pacers against Lakers; it now keeps the last teams you chose, through a match and from one start to the next
-(`[core] TeamMemory`).
+- **Won't start on Windows 10 or 11.** The disc's copy protection does not run there. Fixed with the community's
+  `nbawin.exe` (see Requirements) and our DLLs; no disc or registry needed.
+- **Poor motion and stalls in a match.** Every frame the game asked Windows to describe the keyboard, mouse and
+  controllers, which takes most of a frame now. It now asks once.
+- **Uneven motion.** The game took none, one or two steps a frame as its clock fell. It now takes exactly one.
+- **Intro movie with every other line dark, and the lowest detail on a first start.** The game's processor speed
+  check overflows on processors of 2.15 GHz and up, and then took the PC for a slow one.
+- **Keyboard can't play a match.** The game took every controller Windows ever listed, and USB devices that are not
+  controllers at all, so Controller Select filled up with pads that are not there. Only connected devices are given
+  to it now.
+- **Alt+Tab broken.** The game swallowed the keys, pulled itself back to the front and stayed always on top. It now
+  behaves like any other window. The Windows keys still do nothing in a match, so a slip doesn't open the Start menu.
+- **Alt+F4 and closing from the taskbar did nothing.** They now quit the game, a match included.
+- **Crash with no sound device**, going into a match and on quitting one. The game now plays its sound into nothing.
+- **Camera-cut card stutters above 60 frames a second.** Its animation now keeps its speed at 120.
+- **Exhibition teams forgotten.** The team screen always went back to Pacers against Lakers. It now keeps your last
+  teams, through a match and from one start to the next.
 
-**PS2 intro movies** (Release 8.1, version 0.5.0):
+Every change, with its setting, is in [docs/release-notes.md](docs/release-notes.md).
 
-- If you also own NBA Live 2001 for the PlayStation 2 (USA, SLUS-201.02), the installer can make the PS2 version's
-  EA Sports movie and intro from that disc, its folder, an `.iso`, a `.cue` with its `.bin`, or a raw `.bin`, `.img`
-  or `.mdf` (optional, 47 MB). The game then plays them in place of its own: twice the resolution (640x448 against
-  320x240), twice the frame rate (30 against about 15 a second), and 48 kHz sound, in the 4:3 picture.
-- The disc is checked by the SHA-256 of its two movie files; a different or damaged disc makes nothing. The movies
-  are converted once, by our own code, and nothing of the PS2 disc is in this project or its downloads.
-- On the Enhancements screen (Start and Exit): PS2 Movies, on when the files are there. They need the SDL3 sound
-  (on by default). While they are in use, Skip Intro Movie is off by default, so the PS2 intro is seen; Skip EA Sports
-  Movie stays on (turn it off to see the PS2 logo too). Your own choice there wins. Without the files, or on any
-  fault, the game's own movies play.
-
-**Standards catch-up** (Release 6.1, version 0.4.1):
-
-- The template's installer: Repair (mends the game files, keeps your saves and settings), Update (our files only),
-  a Play button. A part copy of the disc is refused before anything is written.
-- VSync (off, on or adaptive) and variable refresh (G-Sync and FreeSync follow the game; on by default).
-- Score and clock size (`HudScale`, 50 to 200 per cent).
-- The 16-bit look (`Look16`, off by default): 16-bit colour with the 3dfx dither, and the Voodoo 2 or Voodoo 3 output filter.
-- Presets on the Enhancements screen: Original (as the game was before our fixes) and Enhanced (our defaults).
-- The community controller database for pads SDL does not know by itself (`ControllerDb`), and the sound follows
-  Windows when you change the output device.
-
-Keys: Alt+Enter full screen or window, Page Down screenshot (PNG), Ctrl+F11 frame rate, Alt+F4 quit, Shift held at the start for
-a safe start (the game as it shipped, that run only). Logs are in `logs\`; your saves are backed up to `backup\` when a new
-version first runs.
-
-Start the game with `nbawin.exe` (from 0.4.0 there is no launcher; old shortcuts to `NBALive2001.exe` need to point at
-`nbawin.exe`). Settings are in the game (settings icon, Enhancements) and in `ultnbalive2001.ini`; the settings you
-changed in an older `nba2001fix.ini` are carried over on the first start; `docs/release-notes.md` has every
-change and setting.
-
-**Known problems.** In 0.1.0 a sound device is needed and game pads are not supported (both are Release 3's
-work). In 0.2.0 the menus are still for the mouse: on a pad, Cross goes forward and resumes from the pause
-menu, Circle goes back; full menu navigation by pad comes in the next release. In 0.3.0 edge smoothing,
-sharpening and debanding do not act on the Instant Replay screen, and the pad's CRT switch is not kept for
-the next start (it is from 0.4.0).
-
-Planned after that: pad menu navigation, and the rest of the ultnbalive98 feature set. See `src/README.md`.
-
-**Unofficial.** Not affiliated with or endorsed by Electronic Arts. You need your own copy of the
-game. No EA code, data or art, and no exe, is included in this project or its downloads.
+**Unofficial.** Not affiliated with or endorsed by Electronic Arts. You need your own copy of the game. No EA code,
+data or art, and no exe, is included in this project or its downloads.
 
 ## Requirements
 
 - Windows 10 or 11. Also runs under Wine and Proton, with the launch option
   `WINEDLLOVERRIDES="dinput,ddraw=n,b" %command%` (Wine otherwise uses its own copies of those two DLLs).
 - An NBA Live 2001 for Windows disc (or an image of it).
-- The NBA Live Series Center Windows 10 Fix `nbawin.exe`: 3,575,808 bytes, SHA-256
-  `9ed40d69e9a75576f69c968714096fdcca81cd0ad4afe5d74bfc8dbfd175f7b9`.
+- The NBA Live Series Center "NBA Live 2001 Windows 10 Fix" `nbawin.exe`, for owners of the original disc, from
+  [www.nba-live.com](https://www.nba-live.com): 3,575,808 bytes, SHA-256
+  `9ed40d69e9a75576f69c968714096fdcca81cd0ad4afe5d74bfc8dbfd175f7b9`. The installer checks it.
 - Optional, for the PS2 intro movies and 3D crowd: an NBA Live 2001 for PlayStation 2 disc (USA, SLUS-201.02), or an
   image of it.
 
